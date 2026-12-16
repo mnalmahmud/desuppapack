@@ -1,0 +1,29 @@
+name: Extraction failure
+description: Report missing files, incorrect output or a decoder error.
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: Version and platform
+      description: Include desuppapack --version or the commit, Linux distribution and CPU architecture.
+    validations:
+      required: true
+  - type: textarea
+    id: input
+    attributes:
+      label: Input
+      description: Give the app name, version, package format and any splits or decoder override. Please omit private files and download tokens.
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and terminal output
+      description: Replace private paths with placeholders.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to extract?
