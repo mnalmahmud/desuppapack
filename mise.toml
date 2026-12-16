@@ -4,7 +4,7 @@ CARGO_BUILD_TARGET = "{{env.ARCH | default(value=exec(command='uname -m'))}}-unk
 [tools]
 "aqua:rust-cross/cargo-zigbuild" = "0.25.0"
 python = "3.15.2"
-rust = { version = "1.100.1", targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"] }
+rust = { version = "1.100.1", components = ["rustfmt", "clippy", "rust-docs"], targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"] }
 zig = "0.17.1"
 
 [tasks.sources]
@@ -119,7 +119,7 @@ done > "$licenses/bionic.txt"
         vendor/libjnivm/include/jni.h | sort -u
     if [ "${CARGO_BUILD_TARGET%%-*}" = x86_64 ]; then
         echo 'Apache-2.0: Digitalis and Android native bridge support'
-        grep -rhE '^( [*]|//) Copyright' vendor/digitalis vendor/native-bridge-support/guest_state/include | sort -u
+        grep -rhE --exclude-dir=.git '^( [*]|//) Copyright' vendor/digitalis vendor/native-bridge-support/guest_state/include | sort -u
     fi
 } > "$licenses/android.txt"
 
