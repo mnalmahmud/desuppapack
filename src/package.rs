@@ -18,7 +18,10 @@ use zip::ZipArchive;
 const LIBRARIES: &[&str] = &[
     #[cfg(target_arch = "x86_64")]
     "lib/x86_64/libsuperpack-jni.so",
+    #[cfg(target_arch = "x86_64")]
+    "lib/x86_64/libsuperpack.so",
     "lib/arm64-v8a/libsuperpack-jni.so",
+    "lib/arm64-v8a/libsuperpack.so",
 ];
 
 pub fn supported(path: &Path) -> bool {

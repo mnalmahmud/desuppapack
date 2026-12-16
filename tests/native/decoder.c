@@ -1,22 +1,22 @@
 #include <jni.h>
 #include <stddef.h>
 
-#ifdef WITH_TLS
+#if defined(WITH_TLS) || defined(EMULATED_TLS)
 __thread int decoder_tls = 1;
 #endif
 static jlong current;
 
 static jlong read_archive(JNIEnv *env, jclass type, jstring path, jstring kind,
                           jlong offset) {
+#ifdef EMULATED_TLS
+  if (decoder_tls++ != 1 || decoder_tls != 2)
+    return 0;
+#endif
   current = 0;
   const char *text = (*env)->GetStringUTFChars(env, kind, NULL);
   if (!text)
     return 0;
-#ifdef CRASH
-  int valid = text[2] == 'k';
-#else
   int valid = text[2] == 'k' || text[2] == 'o';
-#endif
   (*env)->ReleaseStringUTFChars(env, kind, text);
   return valid;
 }
@@ -41,8 +41,6 @@ static void close_archive(JNIEnv *env, jclass type, jlong archive) {
 static jstring file_name(JNIEnv *env, jclass type, jlong file) {
 #if defined(WRITE_CONFLICT)
   const char *names[] = {"first", "first/blocked", "last"};
-#elif defined(CRASH)
-  const char *names[] = {"first", "unfinished", "last"};
 #else
   const char *names[] = {"first", "nested/second", "empty"};
 #endif
@@ -50,7 +48,7 @@ static jstring file_name(JNIEnv *env, jclass type, jlong file) {
 }
 
 static jint file_length(JNIEnv *env, jclass type, jlong file) {
-#if !defined(WRITE_CONFLICT) && !defined(CRASH)
+#ifndef WRITE_CONFLICT
   if (file == 3)
     return 0;
 #endif
@@ -206,6 +204,20 @@ static int check_stdio(void) {
 }
 #endif
 
+#ifdef ASSET_DECODER
+static jobjectArray unpack_asset(JNIEnv *env, jclass cls, jobject manager,
+                                 jstring input, jstring kind, jstring output) {
+  extern void *fopen(const char *, const char *);
+  extern size_t fwrite(const void *, size_t, size_t, void *);
+  extern int fclose(void *);
+  void *file = fopen("/out/en.pack", "wb");
+  if (!file || fwrite("hello", 1, 5, file) != 5 || fclose(file))
+    return NULL;
+  jclass string = (*env)->FindClass(env, "java/lang/String");
+  return (*env)->NewObjectArray(env, 1, string, NULL);
+}
+#endif
+
 jint JNI_OnLoad(JavaVM *vm, void *reserved) {
 #ifdef ARM_CALLBACKS
   if (!done || initialized != 1 || values[0] != 1 || values[1] != 2)
@@ -219,6 +231,16 @@ jint JNI_OnLoad(JavaVM *vm, void *reserved) {
   if ((*vm)->GetEnv(vm, &environment, JNI_VERSION_1_6) != JNI_OK)
     return JNI_ERR;
   JNIEnv *env = environment;
+#ifdef ASSET_DECODER
+  const JNINativeMethod asset = {
+      "decompress",
+      "(Landroid/content/res/AssetManager;Ljava/lang/String;Ljava/lang/String;"
+      "Ljava/lang/String;)[Ljava/lang/String;",
+      unpack_asset,
+  };
+  jclass cls = (*env)->FindClass(env, "com/facebook/superpack/AssetDecompressor");
+  return (*env)->RegisterNatives(env, cls, &asset, 1) ? JNI_ERR : JNI_VERSION_1_6;
+#endif
   const JNINativeMethod archive_methods[] = {
       {"readNative", "(Ljava/lang/String;Ljava/lang/String;J)J", read_archive},
       {"isEmptyNative", "(J)Z", is_empty},

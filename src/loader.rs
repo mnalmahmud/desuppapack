@@ -94,10 +94,17 @@ fn link<A: RelocationArch>(input: ElfFile, domain: Domain<A>) -> Result<Entry> {
         .with_arch::<A>()
         .run(domain)
         .load_dylib(input)?;
+    // Ads Manager and Messenger Kids import only __emutls_get_address
+    // from libc++_shared. Resolve it locally and reject unresolved imports.
     for &dep in raw.needed_libs() {
         if !matches!(
             dep,
-            b"libc.so" | b"libdl.so" | b"liblog.so" | b"libm.so" | b"libandroid.so"
+            b"libc.so"
+                | b"libdl.so"
+                | b"liblog.so"
+                | b"libm.so"
+                | b"libandroid.so"
+                | b"libc++_shared.so"
         ) {
             return Err(format!(
                 "unsupported decoder dependency: {}",

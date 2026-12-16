@@ -2,6 +2,7 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <forward_list>
@@ -48,7 +49,7 @@ void publish(uintptr_t address, Handler handler) {
   head.store(&entry, std::memory_order_release);
 }
 // Only imported functions get a nonzero address. No other state is published.
-std::atomic<uintptr_t> copy_pc{0}, fill_pc{0};
+std::atomic<uintptr_t> copy_pc{0}, fill_pc{0}, log_pc{0};
 
 // A callback may enter the guest again while its caller's stack is live.
 struct GuestStack {
@@ -91,6 +92,46 @@ template <class R, class... A> void *bind_host(R (*fn)(A...)) {
 unsigned long aux(unsigned long key) {
   return key == AT_PAGESZ ? getauxval(key) : 0;
 }
+// The asset decoder tries fallocate on its memory stream. Do not forward
+// guest syscall numbers to the host kernel.
+long guest_syscall() {
+  errno = ENOSYS;
+  return -1;
+}
+
+// AAPCS64 va_list. Only the output path needs substitution. Diagnostic
+// formats are copied verbatim, like guest_log below.
+struct GuestArgs {
+  uintptr_t *stack;
+  char *gr_top, *vr_top;
+  int gr_offs, vr_offs;
+
+  const char *string() {
+    if (gr_offs >= 0)
+      return reinterpret_cast<const char *>(*stack++);
+    auto addr = gr_top + gr_offs;
+    gr_offs += 8;
+    return *reinterpret_cast<const char **>(addr);
+  }
+};
+
+int format_guest(char *dst, size_t n, const char *fmt, GuestArgs *args) {
+  if (!strcmp(fmt, "%s/%s")) {
+    auto list = *args;
+    auto path = list.string();
+    auto file = list.string();
+    return snprintf(dst, n, "%s/%s", path, file);
+  }
+  return snprintf(dst, n, "%s", fmt);
+}
+
+int checked_format_guest(char *dst, size_t n, int, size_t cap, const char *fmt,
+                         GuestArgs *args) {
+  if (n > cap)
+    abort();
+  return format_guest(dst, n, fmt, args);
+}
+
 int guest_log(int, const char *, const char *fmt) {
   fprintf(stderr, "android: %s\n", fmt);
   return 0;
@@ -162,6 +203,8 @@ void init_guest_jni(JavaVM *vm, JNIEnv *env) {
   JNI(ReleaseStringUTFChars);
   JNI(GetStringUTFLength);
   JNI(NewStringUTF);
+  JNI(NewObjectArray);
+  JNI(SetObjectArrayElement);
   JNI(GetByteArrayElements);
   JNI(ReleaseByteArrayElements);
   JNI(GetArrayLength);
@@ -245,6 +288,12 @@ extern "C" uintptr_t execute(uintptr_t pc, const uintptr_t *args, size_t n) {
     } else if (cpu.insn_addr == fill_pc.load(std::memory_order_relaxed)) {
       memset(reinterpret_cast<void *>(cpu.x[0]), static_cast<int>(cpu.x[1]),
              cpu.x[2]);
+    } else if (cpu.insn_addr == log_pc.load(std::memory_order_relaxed)) {
+      double value;
+      memcpy(&value, &cpu.v[0], sizeof(value));
+      value = std::log2(value);
+      cpu.v[0] = 0;
+      memcpy(&cpu.v[0], &value, sizeof(value));
     } else {
       auto *entry = bucket(cpu.insn_addr).load(std::memory_order_acquire);
       while (entry && entry->address != cpu.insn_addr)

@@ -129,10 +129,15 @@ fn extract(
         output = create(&mut report)?;
         package.unpack(&output)
     } else {
-        let path = args
-            .decoder
-            .clone()
-            .unwrap_or_else(|| args.inputs[0].with_file_name("libsuperpack-jni.so"));
+        let path = args.decoder.clone().unwrap_or_else(|| {
+            let jni = args.inputs[0].with_file_name("libsuperpack-jni.so");
+            let asset = args.inputs[0].with_file_name("libsuperpack.so");
+            if !jni.exists() && asset.is_file() {
+                asset
+            } else {
+                jni
+            }
+        });
         let archive = input::archive(&args.inputs[0])?;
         let decoder = worker::open(&path)?;
         output = create(&mut report)?;

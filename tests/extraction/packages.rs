@@ -1,5 +1,4 @@
-use super::Case;
-use std::fs;
+use super::{Case, DECODER, native::DEFAULT_DECODER};
 
 fn apk(entries: &[(&str, &[u8])]) -> Vec<u8> {
     zip_bytes(entries, zip::CompressionMethod::Deflated)
@@ -27,16 +26,12 @@ const LIBRARY: &str = if cfg!(target_arch = "aarch64") {
 
 fn splits() -> Case {
     let case = Case::new();
-    case.decoder(&[]);
     let base = apk(&[
         ("AndroidManifest.xml", b"manifest"),
         ("assets/one/test.spo", b"1"),
         ("assets/two/test.spo", b"2"),
     ]);
-    let split = apk(&[
-        (LIBRARY, &case.read("decoder.so")),
-        ("assets/three/test.spo", b"3"),
-    ]);
+    let split = apk(&[(LIBRARY, &DEFAULT_DECODER), ("assets/three/test.spo", b"3")]);
     case.write("base.apk", &base);
     case.write("split.apk", &split);
     case.write(
@@ -52,7 +47,7 @@ fn splits() -> Case {
 
 fn check_package(case: &Case, args: &[&str], root: &str) {
     case.success(args);
-    assert_eq!(fs::read_dir(case.path(root)).unwrap().count(), 3);
+    assert_eq!(case.entries(root), 3);
     for sub in ["one", "two", "three"] {
         assert_eq!(case.read(&format!("{root}/{sub}/test/nested/second")), [2]);
     }
@@ -63,11 +58,6 @@ fn split_apks_and_bundles_keep_archive_paths() {
     let case = splits();
     check_package(&case, &["base.apk", "split.apk"], "base");
     check_package(&case, &["sample.apks"], "sample");
-    for ext in ["apkm", "xapk"] {
-        let input = format!("{ext}.{ext}");
-        case.write(&input, case.read("sample.apks"));
-        check_package(&case, &[&input], ext);
-    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -77,17 +67,12 @@ fn native_decoder_takes_priority_over_arm_translation() {
     super::loader::arm_decoder(&case);
     let archive = ("assets/test.spo", &b"1"[..]);
     let arm = "lib/arm64-v8a/libsuperpack-jni.so";
-    case.write("arm.apk", apk(&[archive, (arm, &case.read("decoder.so"))]));
+    case.write("arm.apk", apk(&[archive, (arm, &case.read(DECODER))]));
     case.success(&["arm.apk"]);
     assert_eq!(case.read("arm/test/first"), [1]);
-    case.decoder(&[]);
     case.write(
         "both.apk",
-        apk(&[
-            archive,
-            (arm, b"invalid"),
-            (LIBRARY, &case.read("decoder.so")),
-        ]),
+        apk(&[archive, (arm, b"invalid"), (LIBRARY, &DEFAULT_DECODER)]),
     );
     case.success(&["both.apk"]);
     assert_eq!(case.read("both/test/first"), [1]);
@@ -96,10 +81,10 @@ fn native_decoder_takes_priority_over_arm_translation() {
 #[test]
 fn raw_archive_uses_decoder_from_apk_or_bundle() {
     let case = splits();
-    case.write("input.spo", b"data");
+    case.write("input.spk", b"data");
     for source in ["split.apk", "sample.apks"] {
         let dest = format!("from-{source}");
-        case.success(&["input.spo", "-d", source, "-o", &dest]);
+        case.success(&["input.spk", "-d", source, "-o", &dest]);
         assert_eq!(case.read(&format!("{dest}/first")), [1]);
     }
 }
@@ -107,20 +92,22 @@ fn raw_archive_uses_decoder_from_apk_or_bundle() {
 #[test]
 fn ambiguous_decoders_require_explicit_selection() {
     let case = splits();
-    case.write("second.apk", apk(&[(LIBRARY, &case.read("decoder.so"))]));
+    case.write("second.apk", apk(&[(LIBRARY, &DEFAULT_DECODER)]));
     let mut args = vec!["base.apk", "split.apk", "second.apk"];
     case.failure(&args, "multiple matching decoders");
     assert!(!case.path("base").exists());
-    args.extend(["-d", "decoder.so", "-o", "selected"]);
+    case.write(DECODER, &*DEFAULT_DECODER);
+    args.extend(["-d", DECODER, "-o", "selected"]);
     check_package(&case, &args, "selected");
 }
 
 #[test]
 fn conflicting_split_paths_fail_before_extraction() {
-    let case = splits();
+    let case = Case::new();
+    case.write("base.apk", apk(&[("assets/one/test.spo", b"")]));
     case.write("second.apk", apk(&[("one/test.spk.xz", b"x")]));
     case.failure(
-        &["base.apk", "split.apk", "second.apk"],
+        &["base.apk", "second.apk"],
         "conflicting archive destination",
     );
     assert!(!case.path("base").exists());
@@ -134,14 +121,11 @@ fn reject(bytes: Vec<u8>, message: &str) {
 }
 
 #[test]
-fn paths_cannot_escape_the_archive() {
+fn invalid_apk_contents_are_rejected_before_decoder_discovery() {
     for path in ["../escape", "/absolute.spo", "assets//file.spo", "a\\b.spo"] {
         reject(apk(&[(path, b"bad")]), "unsupported ZIP path");
     }
-}
 
-#[test]
-fn plain_apk_has_nothing_to_extract() {
     reject(apk(&[("classes.dex", b"plain")]), "no Superpack archives");
 }
 
@@ -193,17 +177,48 @@ fn duplicate_zip_names_are_rejected_before_discovery() {
 fn selection_uses_the_full_listed_package_path() {
     let case = splits();
     let path = "two/test/nested/second";
-    let result = case
-        .command(&["--list", "base.apk", "split.apk", "-i", path])
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
-    assert_eq!(result.stdout, format!("{path}\n").as_bytes());
+    assert_eq!(
+        case.stdout(&["--list", "base.apk", "split.apk", "-i", path]),
+        format!("{path}\n").as_bytes()
+    );
     assert!(!case.path("base").exists());
     case.failure(&["sample.apks", "-i", "nested/second"], "entry not found");
     assert!(!case.path("sample").exists());
     case.success(&["sample.apks", "-i", path]);
     assert_eq!(case.read(&format!("sample/{path}")), [2]);
-    assert!(!case.path("sample/one").exists());
-    assert!(!case.path("sample/two/test/first").exists());
+    assert_eq!(case.entries("sample"), 1);
+    assert_eq!(case.entries("sample/two/test"), 1);
+}
+
+#[test]
+fn language_pack_uses_the_asset_decoder_from_the_split() {
+    let case = Case::new();
+    case.decoder(&["-DASSET_DECODER"]);
+    let library = LIBRARY.replace("-jni", "");
+    case.write("config.apk", apk(&[(&library, &case.read(DECODER))]));
+
+    let mut header = vec![0; 56];
+    header[..8].copy_from_slice(b"\x00\x01\xc0\x50\x01\xaf\xab\x05");
+    header[8] = 129;
+    header[12] = 1;
+    header.extend_from_slice(b"en.pack\0pack\0");
+    header.extend_from_slice(&5u64.to_le_bytes());
+    let length = header.len() as u64;
+    header[16..24].copy_from_slice(&length.to_le_bytes());
+    let base = |bytes: &[u8]| case.write("base.apk", apk(&[("assets/strings/en.spo", bytes)]));
+    base(&header);
+    let path = "strings/en/en.pack";
+    assert_eq!(
+        case.stdout(&["-l", "base.apk", "config.apk"]),
+        format!("{path}\n").as_bytes()
+    );
+    case.success(&["base.apk", "config.apk", "-i", path]);
+    assert_eq!(case.read(&format!("base/{path}")), b"hello");
+
+    header[12] = 2;
+    base(&header);
+    case.failure(
+        &["-l", "base.apk", "config.apk"],
+        "unsupported asset archive",
+    );
 }

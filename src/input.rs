@@ -168,7 +168,11 @@ mod tests {
     #[test]
     fn destination_strips_only_the_archive_suffix() {
         assert_eq!(destination(Path::new("a/x.y.spk.xz")), Some("a/x.y".into()));
-        assert_eq!(destination(Path::new("app.apkm")), Some("app".into()));
+        for name in ["app.apk", "app.apks", "app.apkm", "app.xapk"] {
+            let path = Path::new(name);
+            assert!(crate::package::supported(path));
+            assert_eq!(destination(path), Some("app".into()));
+        }
         assert_eq!(destination(Path::new("input.spo")), Some("input".into()));
         for p in ["unsupported.zip", ".spo", "..spk", "...spk.xz"] {
             assert!(destination(Path::new(p)).is_none());

@@ -1,6 +1,6 @@
 //! Compile test inputs into per-test temporary directories.
-use super::Case;
-use std::{path::PathBuf, process::Command};
+use super::{Case, DECODER};
+use std::{path::PathBuf, process::Command, sync::LazyLock};
 
 fn run(cmd: &mut Command) {
     let output = cmd.output().unwrap();
@@ -35,7 +35,22 @@ fn fortify_bounds_checks() {
     run(&mut Command::new(binary));
 }
 
+// Each test gets its own writable copy. Only compilation is shared.
+pub static DEFAULT_DECODER: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let case = Case::new();
+    case.link(&[], &[]);
+    case.read(DECODER)
+});
+
 impl Case {
+    pub(super) fn decoder(&self, flags: &[&str]) {
+        if flags.is_empty() {
+            self.write(DECODER, &*DEFAULT_DECODER);
+        } else {
+            self.link(flags, &[]);
+        }
+    }
+
     pub(super) fn stub(&self, name: &str) -> PathBuf {
         let path = self.path(name);
         run(host_compiler("cc")
@@ -53,7 +68,7 @@ impl Case {
     }
 
     pub(super) fn link(&self, compile: &[&str], link: &[&str]) {
-        let decoder = self.path("decoder.so");
+        let decoder = self.path(DECODER);
         let object = self.path("decoder.o");
         run(Command::new("zig")
             .args([

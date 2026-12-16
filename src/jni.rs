@@ -10,6 +10,7 @@ use std::{
 
 type VmPtr = *mut c_void;
 unsafe extern "C" {
+    fn pack_result(name: *const u8, len: usize, size: usize) -> *const u8;
     fn open_vm(decoder: VmPtr, env: *mut *mut JNIEnv, translated: *mut bool) -> VmPtr;
     fn close_vm(vm: VmPtr);
     fn registered(
@@ -101,7 +102,6 @@ macro_rules! method {
             #[cfg(target_arch = "x86_64")]
             if $translated {
                 // AAPCS64 passes low register bits, including signed JNI values.
-                #[expect(clippy::cast_sign_loss, clippy::cast_possible_truncation, reason = "bit-preserving on the x86_64 translation host")]
                 let args = [$env as usize, owner as usize, $($arg as usize),*];
                 return ($decode)(execute(addr as usize, args.as_ptr(), args.len()))
             }
@@ -144,6 +144,38 @@ pub fn unpack(
     names: &HashSet<Vec<u8>>,
 ) -> Result<()> {
     let (vm, env, translated) = Vm::open(decoder)?;
+    // SAFETY: The VM owns its registration table until the end of unpack.
+    let standard = unsafe {
+        registered(
+            vm.0,
+            c"com/facebook/superpack/SuperpackArchive".as_ptr(),
+            c"readNative".as_ptr(),
+            c"(Ljava/lang/String;Ljava/lang/String;J)J".as_ptr(),
+        )
+    };
+    if standard.is_null() && kind == c"spo" {
+        return unpack_asset(&vm, env, translated, wire, list, names);
+    }
+    unpack_archive(&vm, env, translated, kind, wire, list, names)
+}
+
+#[cfg_attr(
+    target_arch = "x86_64",
+    expect(
+        clippy::cast_sign_loss,
+        clippy::cast_possible_truncation,
+        reason = "pass the low bits of signed JNI arguments in guest registers"
+    )
+)]
+fn unpack_archive(
+    vm: &Vm,
+    env: *mut JNIEnv,
+    translated: bool,
+    kind: &CStr,
+    wire: &mut impl Write,
+    list: bool,
+    names: &HashSet<Vec<u8>>,
+) -> Result<()> {
     #[cfg(not(target_arch = "x86_64"))]
     let _ = translated;
     // SAFETY: Vm outlives the JNI environment, local frames and registered calls.
@@ -234,5 +266,88 @@ pub fn unpack(
         close_archive(handle);
         let closed = check("close archive");
         result.and(closed)
+    }
+}
+
+// WhatsApp's AssetDecompressor writes to a directory and has no iterator.
+// Its v129 language packs have a single entry with the name at byte 56.
+fn language_pack(header: &[u8], length: u64) -> Option<(&[u8], jint)> {
+    if header.get(..8)? != b"\x00\x01\xc0\x50\x01\xaf\xab\x05"
+        || header.get(8..12)? != 129u32.to_le_bytes()
+        || header.get(12..16)? != 1u32.to_le_bytes()
+        || header.get(16..24)? != length.to_le_bytes()
+    {
+        return None;
+    }
+    let fields = header.get(56..)?;
+    let (name, rest) = fields.split_at(fields.iter().position(|&b| b == 0)?);
+    let metadata = &rest[1..];
+    if !name.ends_with(b".pack") || name.contains(&b'/') || name.len() > MAX_NAME {
+        return None;
+    }
+    let bytes = metadata.strip_prefix(b"pack\0")?.get(..8)?;
+    let size = u64::from_le_bytes(bytes.try_into().ok()?);
+    Some((name, jint::try_from(size).ok()?))
+}
+
+fn unpack_asset(
+    vm: &Vm,
+    env: *mut JNIEnv,
+    translated: bool,
+    wire: &mut impl Write,
+    list: bool,
+    names: &HashSet<Vec<u8>>,
+) -> Result<()> {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = translated;
+    let input = std::io::stdin();
+    let length = rustix::fs::fstat(&input)
+        .map_err(|_| "archive length")?
+        .st_size;
+    let mut header = vec![0; MAX_NAME + 70];
+    let n = rustix::io::pread(&input, header.as_mut_slice(), 0).map_err(|_| "read asset header")?;
+    let (name, size) = language_pack(&header[..n], length.cast_unsigned())
+        .ok_or("unsupported asset archive (expected single-file v129 .pack)")?;
+    if !names.is_empty() && !names.contains(name) {
+        return Ok(());
+    }
+    // SAFETY: The VM owns the class and JNI references. The asset adapter
+    // exposes only stdin and one memory stream retained until worker exit.
+    unsafe {
+        let owner = find_class(env, c"com/facebook/superpack/AssetDecompressor")?;
+        let jni = &(**env).v1_2;
+        let decompress = method!(vm, env, translated, owner, c"decompress",
+            c"(Landroid/content/res/AssetManager;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;",
+            (manager: jclass, path: jstring, kind: jstring, dst: jstring) -> jni_sys::jobjectArray,
+            |x| x as jni_sys::jobjectArray);
+        let payload = if list {
+            &[][..]
+        } else {
+            let string = |s: &CStr| (jni.NewStringUTF)(env, s.as_ptr());
+            let path = string(c"/archive");
+            let kind = string(c"spo");
+            let dst = string(c"/out");
+            check_exception(env, "prepare asset")?;
+            if path.is_null() || kind.is_null() || dst.is_null() {
+                return Err("allocation");
+            }
+            let result = decompress(owner.0, path, kind, dst);
+            check_exception(env, "decompress asset")?;
+            if result.is_null() || (jni.GetArrayLength)(env, result) != 1 {
+                return Err("expected one decoded asset");
+            }
+            let len = size.cast_unsigned() as usize;
+            let data = pack_result(name.as_ptr(), name.len(), len);
+            if data.is_null() {
+                return Err("asset name or length mismatch");
+            }
+            std::slice::from_raw_parts(data, len)
+        };
+        wire.write_all(&u32::try_from(name.len()).unwrap().to_ne_bytes())
+            .and_then(|()| wire.write_all(&(if list { 0 } else { size }).to_ne_bytes()))
+            .and_then(|()| wire.write_all(name))
+            .and_then(|()| wire.write_all(payload))
+            .and_then(|()| wire.write_all(&[FINISH]))
+            .map_err(|_| "write asset")
     }
 }

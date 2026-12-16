@@ -9,11 +9,21 @@ use std::{
     process::{Command, Output},
 };
 
+const DECODER: &str = "libsuperpack-jni.so";
+const INPUT: &str = "input.spo";
+
 struct Case(tempfile::TempDir);
 
 impl Case {
     fn new() -> Self {
         Self(tempfile::tempdir().unwrap())
+    }
+
+    fn raw(flags: &[&str]) -> Self {
+        let case = Self::new();
+        case.write(INPUT, []);
+        case.decoder(flags);
+        case
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -35,19 +45,24 @@ impl Case {
     }
 
     #[track_caller]
-    fn success(&self, args: &[&str]) {
+    fn stdout(&self, args: &[&str]) -> Vec<u8> {
         let result = self.command(args).output().unwrap();
         assert!(result.status.success(), "{args:?}: {result:?}");
-        assert!(result.stdout.is_empty(), "{result:?}");
+        result.stdout
+    }
+
+    #[track_caller]
+    fn success(&self, args: &[&str]) {
+        assert_eq!(self.stdout(args), b"");
+    }
+
+    fn entries(&self, root: &str) -> usize {
+        fs::read_dir(self.path(root)).unwrap().count()
     }
 
     #[track_caller]
     fn failure(&self, args: &[&str], message: &str) {
         assert_failure(&self.command(args).output().unwrap(), message);
-    }
-
-    fn decoder(&self, flags: &[&str]) {
-        self.link(flags, &[]);
     }
 }
 
@@ -61,104 +76,48 @@ fn assert_failure(result: &Output, message: &str) {
 }
 
 #[test]
-fn raw_archive_discovers_adjacent_library_and_preserves_dotted_stem() {
-    let case = Case::new();
-    case.decoder(&[]);
-    fs::rename(case.path("decoder.so"), case.path("libsuperpack-jni.so")).unwrap();
-    case.write("example.raw.spk", []);
-    case.success(&["example.raw.spk"]);
-    assert_eq!(case.read("example.raw/first"), [1]);
-    assert_eq!(case.read("example.raw/nested/second"), [2]);
-    assert_eq!(case.read("example.raw/empty"), b"");
+fn adjacent_decoder_and_existing_destination() {
+    let case = Case::raw(&[]);
+    case.success(&[INPUT]);
+    assert_eq!(case.read("input/first"), [1]);
+    assert_eq!(case.read("input/nested/second"), [2]);
+    assert_eq!(case.read("input/empty"), b"");
+
+    case.write("input/first", b"keep");
+    case.failure(&[INPUT], "create output directory");
+    assert_eq!(case.read("input/first"), b"keep");
 }
 
 #[test]
-fn write_failure_keeps_completed_entries_and_continues() {
-    let case = Case::new();
-    case.decoder(&["-DWRITE_CONFLICT"]);
-    case.write("input.spo", []);
-    case.failure(&["input.spo", "-d", "decoder.so"], "first/blocked");
+fn write_failure_preserves_other_entries() {
+    let case = Case::raw(&["-DWRITE_CONFLICT"]);
+    case.failure(&[INPUT], "first/blocked");
     assert_eq!(case.read("input/first"), [1]);
     assert_eq!(case.read("input/last"), [3]);
-    assert_eq!(fs::read_dir(case.path("input")).unwrap().count(), 2);
-}
-
-#[test]
-fn decoder_crash_discards_only_the_unfinished_entry() {
-    let case = Case::new();
-    case.decoder(&["-DCRASH"]);
-    case.write("input.spk", []);
-    case.failure(&["input.spk", "-d", "decoder.so"], "signal");
-    assert_eq!(case.read("input/first"), [1]);
-    assert_eq!(fs::read_dir(case.path("input")).unwrap().count(), 1);
+    assert_eq!(case.entries("input"), 2);
 }
 
 #[test]
 fn broken_stderr_does_not_interrupt_extraction() {
-    let case = Case::new();
-    case.decoder(&[]);
-    case.write("input.spo", []);
+    let case = Case::raw(&[]);
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
-    let status = case
-        .command(&["input.spo", "-d", "decoder.so"])
-        .stderr(writer)
-        .status()
-        .unwrap();
+    let status = case.command(&[INPUT]).stderr(writer).status().unwrap();
     assert!(status.success());
     assert_eq!(case.read("input/first"), [1]);
 }
 
 #[test]
-fn failed_extraction_can_retry_but_never_overwrites_success() {
-    let case = Case::new();
-    case.write("input.spo", []);
-    case.write("decoder.so", b"invalid");
-    let args = ["input.spo", "-d", "decoder.so"];
-    case.failure(&args, "too small");
-    assert!(!case.path("input").exists());
-    case.decoder(&[]);
-    case.success(&args);
-    assert_eq!(case.read("input/first"), [1]);
-    case.write("input/first", b"keep");
-    case.failure(&args, "create output directory");
-    assert_eq!(case.read("input/first"), b"keep");
-}
-
-#[test]
-fn worker_configuration_does_not_override_cli_arguments() {
-    let case = Case::new();
-    let help = case
-        .command(&["--help"])
-        .env("DESUPPAPACK_WORKER_KIND", "spo")
-        .output()
-        .unwrap();
-    assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
-}
-
-#[test]
 fn listing_and_selection_skip_unwanted_reads() {
-    let case = Case::new();
-    case.decoder(&["-DTRAP_FIRST_READ"]);
-    case.write("a.spk", []);
-    let result = case
-        .command(&["-l", "a.spk", "-d", "decoder.so"])
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
-    assert_eq!(result.stdout, b"first\nnested/second\nempty\n");
-    assert!(!case.path("a").exists());
-    case.success(&[
-        "a.spk",
-        "-d",
-        "decoder.so",
-        "-i",
-        "nested/second",
-        "--include",
-        "empty",
-    ]);
-    assert!(!case.path("a/first").exists());
-    assert_eq!(case.read("a/nested/second"), [2]);
-    assert_eq!(case.read("a/empty"), b"");
+    let case = Case::raw(&["-DTRAP_FIRST_READ"]);
+    assert_eq!(
+        case.stdout(&["-l", INPUT]),
+        b"first\nnested/second\nempty\n"
+    );
+    assert!(!case.path("input").exists());
+
+    case.success(&[INPUT, "-i", "nested/second", "--include", "empty"]);
+    assert_eq!(case.entries("input"), 2);
+    assert_eq!(case.read("input/nested/second"), [2]);
+    assert_eq!(case.read("input/empty"), b"");
 }

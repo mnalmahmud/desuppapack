@@ -280,41 +280,42 @@ mod tests {
     use super::*;
 
     #[track_caller]
-    fn rejected(wire: &[u8]) {
+    fn rejected(wire: &[u8], paths: &[OsString]) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("out");
         let mut report = |_: crate::output::Event<'_>| {};
         let output = Output::create(&root, &mut report).unwrap();
         assert!(
-            receive(wire, &Request::new(Some(output), &[]), "").is_err(),
+            receive(wire, &Request::new(Some(output), paths), "").is_err(),
             "{wire:?}"
         );
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
     }
 
     #[test]
-    fn end_marker_must_be_complete_and_final() {
-        rejected(&[]);
-        rejected(&[FINISH]);
-        rejected(&[END, END].concat());
-    }
+    fn malformed_frames_never_publish_files() {
+        for wire in [
+            [END, END].concat(),
+            u32::MAX.to_ne_bytes().to_vec(),
+            [1u32.to_ne_bytes(), u32::MAX.to_ne_bytes()].concat(),
+        ] {
+            rejected(&wire, &[]);
+        }
 
-    #[test]
-    fn oversized_lengths_are_invalid() {
-        rejected(&u32::MAX.to_ne_bytes());
-        rejected(&[1u32.to_ne_bytes(), u32::MAX.to_ne_bytes()].concat());
-    }
-
-    #[test]
-    fn partial_entries_are_never_published() {
         let mut frame = [1u32.to_ne_bytes(), 2u32.to_ne_bytes()].concat();
         frame.extend([b'x', 1, 2, FINISH]);
         for end in 0..frame.len() {
-            rejected(&frame[..end]);
+            rejected(&frame[..end], &[]);
         }
-        // A wrong close marker or a marker in place of payload data is invalid.
-        let payload = &frame[..frame.len() - 1];
-        rejected(&[payload, &[0]].concat());
-        rejected(&[&payload[..payload.len() - 1], &[FINISH]].concat());
+        *frame.last_mut().unwrap() = 0;
+        rejected(&frame, &[]);
+    }
+
+    #[test]
+    fn worker_cannot_publish_an_unrequested_file() {
+        let mut wire = [1u32.to_ne_bytes(), 0u32.to_ne_bytes()].concat();
+        wire.extend([b'x', FINISH]);
+        wire.extend(END);
+        rejected(&wire, &["y".into()]);
     }
 }

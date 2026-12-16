@@ -12,6 +12,7 @@ struct symbol {
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <linux/futex.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -56,24 +57,20 @@ extern char *__strchr_chk(const char *, int, size_t);
 extern size_t __strlen_chk(const char *, size_t);
 extern char *__strncpy_chk2(char *, const char *, size_t, size_t, size_t);
 
-// Asset-backed payloads cannot be opened by the archive-only worker.
-static _Noreturn void unsupported_asset_api(const char *name) {
-  fprintf(stderr, "decoder requires unsupported Android asset API: %s\n", name);
-  fflush(stderr);
-  _Exit(70);
-}
-
+// One virtual asset per sandbox. No decoder-supplied path reaches the host.
 static void *AAssetManager_fromJava(void *env, void *manager) {
-  unsupported_asset_api(__func__);
+  return manager;
 }
 static void *AAssetManager_open(void *manager, const char *name, int mode) {
-  unsupported_asset_api(__func__);
+  return !strcmp(name, "/archive") ? manager : NULL;
 }
-static void AAsset_close(void *asset) {
-  unsupported_asset_api(__func__);
-}
+static void AAsset_close(void *asset) {}
 static int AAsset_openFileDescriptor(void *asset, long *start, long *length) {
-  unsupported_asset_api(__func__);
+  struct stat st;
+  if (fstat(STDIN_FILENO, &st)) return -1;
+  *start = 0;
+  *length = st.st_size;
+  return dup(STDIN_FILENO);
 }
 
 static int __system_property_get(const char *name, char *value) {
@@ -107,7 +104,31 @@ static int open_without_mode(const char *path, int flags) {
   return dup(STDIN_FILENO);
 }
 
+// AssetDecompressor opens a single output file, then checks its mode.
+// Keep it in memory until the worker has validated and sent the result.
+static char *pack_bytes;
+static char *pack_name;
+static size_t pack_len;
+
+const void *pack_result(const void *name, size_t len, size_t size) {
+  if (!pack_name || size != pack_len || strlen(pack_name) != len ||
+      memcmp(pack_name, name, len))
+    return NULL;
+  return pack_bytes;
+}
+
+static int pack_chmod(const char *path, mode_t mode) {
+  if (!strncmp(path, "/out/", 5)) return 0;
+  errno = EACCES;
+  return -1;
+}
+
 static FILE *archive_fopen(const char *path, const char *mode) {
+  if (!strncmp(path, "/out/", 5) && !strcmp(mode, "wb") && !pack_name) {
+    pack_name = strdup(path + 5);
+    if (!pack_name) return NULL;
+    return open_memstream(&pack_bytes, &pack_len);
+  }
   if (strcmp(mode, "r") && strcmp(mode, "rb")) {
     errno = EACCES;
     return NULL;
@@ -128,6 +149,37 @@ static int register_fork(void (*prepare)(void), void (*parent)(void),
 
 static void *guest_dlopen_ext(const char *name, int flags, const void *ext) {
   return ext ? NULL : dlopen(name, flags);
+}
+
+static ssize_t checked_read(int fd, void *buf, size_t n, size_t capacity) {
+  if (n > capacity) abort();
+  return read(fd, buf, n);
+}
+
+static int checked_vsnprintf(char *s, size_t n, int flags, size_t capacity,
+                            const char *fmt, va_list args) {
+  if (n > capacity) abort();
+  return vsnprintf(s, n, fmt, args);
+}
+
+static int archive_stat(const char *path, void *out) {
+  if (!pack_bytes || strncmp(path, "/out/", 5) || strcmp(path + 5, pack_name)) {
+    errno = ENOENT;
+    return -1;
+  }
+#ifdef __x86_64__
+  extern _Bool guest_arm64;
+  if (guest_arm64) {
+    // AArch64 Linux stat is 128 bytes with mode at 16 and size at 48.
+    uint32_t mode = S_IFREG | 0600;
+    memset(out, 0, 128);
+    memcpy((char *)out + 16, &mode, sizeof(mode));
+    memcpy((char *)out + 48, &pack_len, sizeof(pack_len));
+    return 0;
+  }
+#endif
+  *(struct stat *)out = (struct stat){.st_mode = S_IFREG | 0600, .st_size = pack_len};
+  return 0;
 }
 
 void *android_import(const char *name) {

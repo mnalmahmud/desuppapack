@@ -119,3 +119,40 @@ unsafe extern "C" fn funopen(
         file
     }
 }
+
+// Android compiler-rt's emulated TLS control block on LP64.
+#[repr(C)]
+struct TlsControl {
+    size: usize,
+    alignment: usize,
+    index: usize,
+    initial: *const u8,
+}
+
+unsafe extern "C" fn emutls(control: *const TlsControl) -> Ptr {
+    use std::{cell::RefCell, collections::HashMap};
+    thread_local! {
+        static SLOTS: RefCell<HashMap<*const TlsControl, Box<[u8]>>> = RefCell::default();
+    }
+    // SAFETY: The decoder owns the descriptor and, when present, its
+    // size-byte template. Both remain mapped for the worker lifetime.
+    let c = unsafe { &*control };
+    assert!(c.alignment.is_power_of_two());
+    SLOTS.with_borrow_mut(|slots| {
+        let slot = slots.entry(control).or_insert_with(|| {
+            let mut data = vec![0; c.size.checked_add(c.alignment).unwrap()].into_boxed_slice();
+            if !c.initial.is_null() {
+                let start = data.as_ptr().align_offset(c.alignment);
+                // SAFETY: The extra alignment bytes leave room for the whole template.
+                unsafe {
+                    data[start..]
+                        .as_mut_ptr()
+                        .copy_from_nonoverlapping(c.initial, c.size);
+                }
+            }
+            data
+        });
+        let ptr = slot.as_mut_ptr();
+        ptr.wrapping_add(ptr.align_offset(c.alignment)).cast()
+    })
+}
