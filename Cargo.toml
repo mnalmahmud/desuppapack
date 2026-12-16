@@ -6,7 +6,7 @@ authors = ["Muhtasham Nawr al-Mahmud"]
 license = "MIT"
 keywords = ["superpack", "android", "apk", "extraction"]
 categories = ["command-line-utilities", "compression"]
-description = "Superpack archive extractor for authorized vulnerability research on Meta and other Android apps"
+description = "Extract Superpack archives from Android APKs, split APKs, bundles and standalone files on Linux"
 repository = "https://github.com/mnalmahmud/desuppapack"
 
 [dependencies]

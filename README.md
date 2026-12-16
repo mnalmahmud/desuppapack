@@ -1,16 +1,13 @@
 # desuppapack
 
-desuppapack is a Linux command-line tool for **authorized vulnerability
-research** on Meta apps and other Android apps that use Superpack.
+desuppapack extracts Superpack archives from Android APKs, split APKs
+and bundles on Linux. It also opens standalone Superpack archives.
 
 Superpack is an archive format Meta uses to reduce app size. Unzipping
 an APK can leave DEX files and native libraries packed inside archives
 such as `assets/lib/libs.spk.xz`. desuppapack runs the app's own decoder
-in a sandboxed process and extracts those files for analysis without
-installing or launching the app.
-
-Use desuppapack only on apps you have permission to assess and within
-the scope of that authorization.
+in a sandboxed process to recover the original files without installing
+or launching the app.
 
 ## Usage
 
