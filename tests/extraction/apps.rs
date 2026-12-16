@@ -11,6 +11,7 @@ fn request(url: &str, target: &Path, head: bool) -> (String, u64) {
         "-qfsSL",
         "--proto",
         "=https",
+        "--retry-all-errors",
         "--retry",
         "2",
         "--connect-timeout",
@@ -50,7 +51,12 @@ fn latest(package: &str) -> (PathBuf, &'static str) {
     lock.lock().unwrap();
 
     // Redirect URLs expire. Compare the final object's ETag and byte length instead.
-    let url = format!("https://d.apkpure.net/b/APK/{package}?version=latest");
+    // WhatsApp ships the decoder in an architecture split outside the base APK.
+    let format = match package {
+        "com.whatsapp" | "com.whatsapp.w4b" => "XAPK",
+        _ => "APK",
+    };
+    let url = format!("https://d.apkpure.net/b/{format}/{package}?version=latest");
     let latest = request(&url, Path::new("/dev/null"), true);
     let cached = cache.join(format!("{package}-{}.zip", latest.0));
     let valid = |path: &Path| {
@@ -83,17 +89,21 @@ fn latest(package: &str) -> (PathBuf, &'static str) {
 fn extract_app(package: &str) {
     let case = Case::new();
     let (cached, ext) = latest(package);
-    let input = format!("{package}.{ext}");
+    let input = format!("app.{ext}");
     std::os::unix::fs::symlink(cached, case.path(&input)).unwrap();
-    case.success(&[&input, "-o", "out"]);
-    assert!(has_file(&case.path("out")), "{package}: no decoded files");
+    case.success(&[&input]);
+    assert!(
+        has_payload(&case.path("app")),
+        "{package}: no decoded files"
+    );
 }
 
-fn has_file(dir: &Path) -> bool {
+fn has_payload(dir: &Path) -> bool {
     fs::read_dir(dir).unwrap().any(|entry| {
         let entry = entry.unwrap();
         let kind = entry.file_type().unwrap();
-        kind.is_file() || (kind.is_dir() && has_file(&entry.path()))
+        (kind.is_file() && entry.metadata().unwrap().len() > 0)
+            || (kind.is_dir() && has_payload(&entry.path()))
     })
 }
 
@@ -110,4 +120,39 @@ fn facebook() {
 #[test]
 fn instagram() {
     extract_app("com.instagram.android");
+}
+
+#[test]
+fn messenger() {
+    extract_app("com.facebook.orca");
+}
+
+#[test]
+fn business_suite() {
+    extract_app("com.facebook.pages.app");
+}
+
+#[test]
+fn instagram_lite() {
+    extract_app("com.instagram.lite");
+}
+
+#[test]
+fn whatsapp() {
+    extract_app("com.whatsapp");
+}
+
+#[test]
+fn whatsapp_business() {
+    extract_app("com.whatsapp.w4b");
+}
+
+#[test]
+fn ads_manager() {
+    extract_app("com.facebook.adsmanager");
+}
+
+#[test]
+fn messenger_kids() {
+    extract_app("com.facebook.talk");
 }

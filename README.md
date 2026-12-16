@@ -50,8 +50,13 @@ Facebook Lite APK containing `assets/lib/libs.spk.xz` can yield
 Use `-o` to choose a new output directory. For split APKs, supply the
 base and architecture split from the same release together.
 
-For a raw archive, place `libsuperpack-jni.so` beside it or use `-d` to
-select a decoder library, APK or bundle from the same app and release.
+For WhatsApp and WhatsApp Business, use the complete XAPK or supply
+the base APK and matching architecture split together. desuppapack
+supports their single-file v129 `.spo` language packs.
+
+For a raw archive, place `libsuperpack-jni.so` or `libsuperpack.so`
+beside it or use `-d` to select a decoder library, APK or bundle from
+the same app and release.
 Different apps can use different decoders even when the archive version
 matches.
 
@@ -88,9 +93,11 @@ mise run build
 The build fetches pinned native dependencies into `vendor/` and writes
 a release archive and SHA-256 checksum to `target/dist/`.
 
-To run the test suite, use `mise run test`. It also downloads the latest
-available Facebook Lite, Facebook and Instagram packages from APKPure
-and runs each app's decoder.
+Run `mise run test` to test extraction locally. The same suite runs on
+x86_64 and ARM64 in CI. It checks APKPure for the latest versions of
+Facebook, Facebook Lite, Instagram, Instagram Lite, Messenger, Messenger
+Kids, Meta Business Suite, Meta Ads Manager, WhatsApp and WhatsApp Business.
+Downloads are cached locally. Release tags skip the live app tests.
 
 ## License
 
