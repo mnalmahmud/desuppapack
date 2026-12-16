@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <sys/mman.h>
@@ -91,6 +92,21 @@ void EmitInterpretInsn(Asm *as, GuestAddr pc) {
 void EmitSyscall(Asm *as, GuestAddr pc) { EmitInterpretInsn(as, pc); }
 
 namespace {
+// Digitalis probes a whole region twice when loop detection is enabled.
+// A64 conditional branches encode at least 14 displacement bits at bit 5,
+// and B/BL encode 26 at bit 0. False positives just keep the normal probe.
+bool may_loop(GuestAddr start, GuestAddr end) {
+  for (auto pc = start; pc < end; pc += 4) {
+    uint32_t insn;
+    std::memcpy(&insn, reinterpret_cast<const void *>(pc), sizeof(insn));
+    const auto delta = (start - pc) >> 2;
+    if ((((insn >> 5) ^ delta) & 0x3fff) == 0 ||
+        ((insn ^ delta) & 0x3ffffff) == 0)
+      return true;
+  }
+  return false;
+}
+
 std::unique_ptr<MachineCode> compile(GuestAddr pc, GuestAddr end) {
   // Chain guest blocks locally. The dispatcher owns callbacks and interpreter
   // exits.
@@ -99,7 +115,7 @@ std::unique_ptr<MachineCode> compile(GuestAddr pc, GuestAddr end) {
       TryLiteTranslateRegion(pc, mc.get(),
                              {.end_pc = end,
                               .allow_dispatch = true,
-                              .allow_in_region_loops = true,
+                              .allow_in_region_loops = may_loop(pc, end),
                               .counter_threshold_callback = nullptr});
   if (!ok) {
     // Reuse the supported prefix before an interpreter-only instruction.
