@@ -70,7 +70,13 @@ fn arm_callbacks_work_with_and_without_jit() {
         vec![SeccompRule::new(vec![executable]).unwrap()],
     );
     assert!(result.status.success(), "{result:?}");
-    assert_eq!(case.read("fallback/nested/second"), [2]);
+    for name in ["first", "nested/second", "empty"] {
+        assert_eq!(
+            case.read(&format!("fallback/{name}")),
+            case.read(&format!("input/{name}")),
+            "{name}"
+        );
+    }
 }
 
 #[test]

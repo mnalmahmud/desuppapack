@@ -32,8 +32,7 @@ pub fn prepare(decoder: RawFd) -> io::Result<()> {
 }
 
 fn check_descriptors() -> io::Result<()> {
-    // The internal worker can be invoked directly. Validate raw descriptors
-    // before constructing Rust owners or borrowing them for Landlock.
+    // Validate inherited descriptors before constructing Rust file handles.
     for (fd, kind, mode) in [
         (0, libc::S_IFREG, libc::O_RDONLY),
         (3, libc::S_IFREG, libc::O_RDONLY),
