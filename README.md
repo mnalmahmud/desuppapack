@@ -55,8 +55,7 @@ a release archive and SHA-256 checksum to `target/dist/`.
 
 To run the test suite, use `mise run test`. It also downloads the latest
 available Facebook Lite, Facebook and Instagram packages from APKPure
-and runs each app's decoder. APKs and decoder libraries are excluded
-from the repository and release archives.
+and runs each app's decoder.
 
 ## License
 
