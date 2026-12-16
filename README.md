@@ -45,14 +45,17 @@ Facebook Lite APK containing `assets/lib/libs.spk.xz` can yield
 | --- | --- |
 | Base APK and architecture split | `desuppapack base.apk config.arm64_v8a.apk` |
 | Bundle (`.apkm`, `.apks`, `.xapk`) | `desuppapack app.apkm -o extracted` |
-| Raw archive (`.spo`, `.spk`, `.spk.xz`) | `desuppapack libs.spk.xz -d app.apk` |
+| Raw archive (`.spo`, `.spk`, `.spk.xz`, `.oba`) | `desuppapack libs.spk.xz -d app.apk` |
 
 Use `-o` to choose a new output directory. For split APKs, supply the
 base and architecture split from the same release together.
 
 For WhatsApp and WhatsApp Business, use the complete XAPK or supply
 the base APK and matching architecture split together. desuppapack
-supports their single-file v129 `.spo` language packs.
+extracts language packs, native libraries embedded in `libs.so` and
+Openbox (`.oba`) entries. Openbox exposes entries by index, so their
+filenames start at `0`. You can also pass an ELF containing an exported
+Superpack archive directly, e.g. `desuppapack libs.so -d app.xapk`.
 
 For a raw archive, place `libsuperpack-jni.so` or `libsuperpack.so`
 beside it or use `-d` to select a decoder library, APK or bundle from
@@ -62,16 +65,24 @@ matches.
 
 ### List and select files
 
-These options are available in builds from `main` after v0.1.0.
+Listing and selective extraction require v0.2.0 or later.
 
 ```sh
 desuppapack --list app.apk
 desuppapack app.apk --include lib/libs/libbreakpad.so
+desuppapack whatsapp.xapk -i '*/libwhatsapp.so'
+desuppapack whatsapp.xapk -i compressed/strings/ -i '*.so'
 ```
 
 `--list` prints one relative path per line without creating an output
-directory. Use the exact path with `--include` for each file you want.
-If a path is missing, the command exits with an error and keeps any
+directory. Run extraction separately with `--include` for an exact path,
+a directory (including its descendants) or a quoted glob. Patterns match
+the full relative path. `*` spans directories, `?` matches one character
+and `[abc]` matches one of the listed characters. Repeat `-i` to combine
+selections. A WhatsApp v129 archive is decoded and checked in full even
+when only a subset of its entries is written.
+
+If any selection matches nothing, the command exits with an error and keeps any
 files already extracted.
 
 ## Build from source
@@ -95,8 +106,9 @@ a release archive and SHA-256 checksum to `target/dist/`.
 
 Run `mise run test` to test extraction locally. The same suite runs on
 x86_64 and ARM64 in CI. It checks APKPure for the latest versions of
-Facebook, Facebook Lite, Instagram, Instagram Lite, Messenger, Messenger
-Kids, Meta Business Suite, Meta Ads Manager, WhatsApp and WhatsApp Business.
+Facebook, Facebook Lite, Instagram, Instagram Lite, Threads, Messenger,
+Messenger Kids, Meta Business Suite, Meta Ads Manager, WhatsApp and
+WhatsApp Business.
 Downloads are cached locally. Release tags skip the live app tests.
 
 ## License

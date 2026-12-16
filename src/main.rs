@@ -49,9 +49,9 @@ struct Args {
     #[arg(required = true, value_name = "INPUT")]
     inputs: Vec<PathBuf>,
     /// Print entry paths without writing files.
-    #[arg(short, long, conflicts_with = "output")]
+    #[arg(short, long, conflicts_with_all = ["output", "include"])]
     list: bool,
-    /// Select an exact path from --list. Repeat for multiple files.
+    /// Extract a path, directory or glob. Repeat for multiple selections.
     #[arg(short, long, value_name = "PATH")]
     include: Vec<std::ffi::OsString>,
     /// Destination (defaults to the first input without its suffix).

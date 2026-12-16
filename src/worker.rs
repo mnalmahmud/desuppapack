@@ -1,7 +1,7 @@
 use crate::{Error, Result, input::Input, output::Output};
 use std::{
     collections::HashSet,
-    ffi::{OsStr, OsString},
+    ffi::{CString, OsStr, OsString},
     fs::File,
     io::{self, BufReader, BufWriter, Read, Write},
     os::unix::ffi::OsStrExt,
@@ -32,6 +32,41 @@ pub const ARCHIVE_KIND: &str = "DESUPPAPACK_WORKER_KIND";
 
 const LIST: &str = "DESUPPAPACK_LIST";
 const INCLUDE: &str = "DESUPPAPACK_INCLUDE_";
+const PREFIX: &str = "DESUPPAPACK_PREFIX";
+
+fn matches_path(pattern: &[u8], path: &[u8]) -> bool {
+    let pattern = pattern.strip_suffix(b"/").unwrap_or(pattern);
+    if path == pattern
+        || path
+            .strip_prefix(pattern)
+            .is_some_and(|tail| tail.starts_with(b"/"))
+    {
+        return true;
+    }
+    if !pattern.iter().any(|b| b"*?[".contains(b)) {
+        return false;
+    }
+    let (Ok(pattern), Ok(path)) = (CString::new(pattern), CString::new(path)) else {
+        return false;
+    };
+    // SAFETY: Both strings remain NUL-terminated for the call. Wildcards span directories.
+    unsafe { libc::fnmatch(pattern.as_ptr(), path.as_ptr(), 0) == 0 }
+}
+
+pub struct Selection {
+    prefix: Vec<u8>,
+    paths: Vec<OsString>,
+}
+
+impl Selection {
+    pub fn accepts(&self, name: &[u8]) -> bool {
+        if self.paths.is_empty() {
+            return true;
+        }
+        let full = [self.prefix.as_slice(), name].concat();
+        self.paths.iter().any(|p| matches_path(p.as_bytes(), &full))
+    }
+}
 
 pub struct Request<'a> {
     pub files: Option<Output<'a>>,
@@ -48,14 +83,12 @@ impl<'a> Request<'a> {
         }
     }
 
-    fn names<'b>(&'b self, prefix: &'b str) -> impl Iterator<Item = &'b [u8]> {
-        self.paths
-            .iter()
-            .filter_map(move |p| p.as_bytes().strip_prefix(prefix.as_bytes()))
-    }
-
     pub fn includes_archive(&self, prefix: &str) -> bool {
-        self.paths.is_empty() || self.names(prefix).next().is_some()
+        self.paths.is_empty()
+            || self.paths.iter().any(|p| {
+                let literal = p.as_bytes().split(|b| b"*?[".contains(b)).next().unwrap();
+                literal.starts_with(prefix.as_bytes()) || prefix.as_bytes().starts_with(literal)
+            })
     }
 
     pub fn check_matches(&self) -> Result<()> {
@@ -71,15 +104,21 @@ impl<'a> Request<'a> {
 
 pub fn run(kind: &std::ffi::OsStr) -> ExitCode {
     let kind = match kind.to_str() {
+        Some("oba") => c"oba",
         Some("spo") => c"spo",
         Some("spk") => c"spk",
         _ => return ExitCode::FAILURE,
     };
     let list = std::env::var_os(LIST).is_some();
-    let names: HashSet<_> = std::env::vars_os()
-        .filter(|(key, _)| key.as_bytes().starts_with(INCLUDE.as_bytes()))
-        .map(|(_, value)| value.into_encoded_bytes())
-        .collect();
+    let names = Selection {
+        prefix: std::env::var_os(PREFIX)
+            .unwrap_or_default()
+            .into_encoded_bytes(),
+        paths: std::env::vars_os()
+            .filter(|(key, _)| key.as_bytes().starts_with(INCLUDE.as_bytes()))
+            .map(|(_, value)| value)
+            .collect(),
+    };
     if let Err(error) = crate::sandbox::restrict() {
         eprintln!("sandbox setup failed (requires seccomp): {error}");
         return ExitCode::FAILURE;
@@ -142,13 +181,21 @@ fn receive(mut reader: impl Read, output: &Request<'_>, prefix: &str) -> io::Res
         reader.read_exact(&mut buf[..len])?;
         let name = [prefix.as_bytes(), &buf[..len]].concat();
         // Enforce the selection independently of the sandboxed decoder.
-        if (!output.paths.is_empty() && !output.paths.iter().any(|p| p.as_bytes() == name))
+        if (!output.paths.is_empty()
+            && !output
+                .paths
+                .iter()
+                .any(|p| matches_path(p.as_bytes(), &name)))
             || (output.files.is_none() && remaining != 0)
         {
             break;
         }
         if !output.paths.is_empty() {
-            output.missing.lock().unwrap().remove(name.as_slice());
+            output
+                .missing
+                .lock()
+                .unwrap()
+                .retain(|p| !matches_path(p, &name));
         }
         if let Some(files) = &output.files {
             let mut entry = files.begin(name);
@@ -195,6 +242,15 @@ struct Pipes {
     message: Vec<u8>,
 }
 
+// Keep the tail so verbose native logs cannot obscure the final decoder error.
+fn read_log(log: &mut impl Read, message: &mut Vec<u8>) -> io::Result<usize> {
+    let mut bytes = [0; 4096];
+    let n = log.read(&mut bytes)?;
+    message.drain(..(message.len() + n).saturating_sub(bytes.len()));
+    message.extend_from_slice(&bytes[..n]);
+    Ok(n)
+}
+
 impl Read for Pipes {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         use rustix::event::{PollFd, PollFlags, poll};
@@ -205,14 +261,8 @@ impl Read for Pipes {
             ];
             poll(&mut fds, None)?;
             let ready = !fds[1].revents().is_empty();
-            if !fds[0].revents().is_empty() {
-                let mut bytes = [0; 4096];
-                let n = log.read(&mut bytes)?;
-                self.message
-                    .extend_from_slice(&bytes[..n.min(4096 - self.message.len())]);
-                if n == 0 {
-                    self.log = None;
-                }
+            if !fds[0].revents().is_empty() && read_log(log, &mut self.message)? == 0 {
+                self.log = None;
             }
             if ready {
                 break;
@@ -234,8 +284,9 @@ pub fn extract(decoder: &File, input: &Input, output: &Request<'_>, prefix: &str
     if output.files.is_none() {
         cmd.env(LIST, "1");
     }
-    for (i, name) in output.names(prefix).enumerate() {
-        cmd.env(format!("{INCLUDE}{i}"), OsStr::from_bytes(name));
+    cmd.env(PREFIX, prefix);
+    for (i, name) in output.paths.iter().enumerate() {
+        cmd.env(format!("{INCLUDE}{i}"), name);
     }
     // SAFETY: No allocation or locks in the child before exec. Keep decoder alive through spawn.
     unsafe {
@@ -258,11 +309,7 @@ pub fn extract(decoder: &File, input: &Input, output: &Request<'_>, prefix: &str
     }
     let mut msg = pipes.message;
     if let Some(mut log) = pipes.log {
-        let _ = log
-            .by_ref()
-            .take((4096 - msg.len()) as u64)
-            .read_to_end(&mut msg);
-        let _ = io::copy(&mut log, &mut io::sink());
+        while matches!(read_log(&mut log, &mut msg), Ok(1..)) {}
     }
     let status = child.wait()?;
     if !status.success() {

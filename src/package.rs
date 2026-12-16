@@ -68,10 +68,16 @@ fn checked_zip<R: Read + Seek>(file: R) -> Result<ZipArchive<R>> {
 
 type Apk = ZipArchive<Region>;
 
+struct Archive {
+    name: String,
+    prefix: String,
+    embedded: Option<input::Input>,
+}
+
 struct Part {
     name: String,
     zip: Apk,
-    archives: VecDeque<(String, String)>,
+    archives: VecDeque<Archive>,
 }
 
 pub struct Package {
@@ -181,15 +187,27 @@ impl Package {
                 discovery.inspect(&mut zip);
             }
             let mut archives = VecDeque::new();
-            for name in zip.file_names() {
-                let name = name?;
+            for index in 0..zip.len() {
+                let name = zip.by_index_data(index)?.name()?.into_owned();
                 let path = Path::new(name.strip_prefix("assets/").unwrap_or(&name));
                 if name.ends_with('/') || input::suffix(path).is_none() {
                     continue;
                 }
                 let root = input::destination(path)
                     .ok_or_else(|| Error::Message(format!("invalid archive path {name:?}")))?;
-                archives.push_back((name.into_owned(), format!("{}/", root.display())));
+                let embedded = if input::suffix(path) == Some(".so") {
+                    let Some(input) = input::embedded(zip.by_index(index)?)? else {
+                        continue;
+                    };
+                    Some(input)
+                } else {
+                    None
+                };
+                archives.push_back(Archive {
+                    name,
+                    prefix: format!("{}/", root.display()),
+                    embedded,
+                });
             }
             if !archives.is_empty() {
                 parts.push_back(Part {
@@ -204,7 +222,7 @@ impl Package {
         let mut roots: Vec<_> = parts
             .iter()
             .flat_map(|p| &p.archives)
-            .map(|(_, root)| root.as_str())
+            .map(|archive| archive.prefix.as_str())
             .collect();
         roots.sort_unstable();
         for pair in roots.windows(2) {
@@ -238,7 +256,11 @@ impl Package {
                 let Some(part) = queue.front_mut() else {
                     return Ok(());
                 };
-                let (name, prefix) = part.archives.pop_front().unwrap();
+                let Archive {
+                    name,
+                    prefix,
+                    embedded,
+                } = part.archives.pop_front().unwrap();
                 if !output.includes_archive(&prefix) {
                     if part.archives.is_empty() {
                         queue.pop_front();
@@ -246,7 +268,7 @@ impl Package {
                     continue;
                 }
                 let label = format!("{} / {name:?}", part.name);
-                let archive = part.read(&name);
+                let archive = embedded.map_or_else(|| part.read(&name), Ok);
                 if archive.is_err() {
                     queue.clear();
                 } else if part.archives.is_empty() {

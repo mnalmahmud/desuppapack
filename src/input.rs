@@ -15,7 +15,7 @@ pub struct Input {
 
 pub fn suffix(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.as_bytes();
-    [".spk.xz", ".spk", ".spo"]
+    [".spk.xz", ".spk", ".spo", ".oba", ".so"]
         .into_iter()
         .find(|s| name.ends_with(s.as_bytes()))
 }
@@ -86,10 +86,76 @@ pub fn from_file(path: &Path, file: File) -> Result<Input> {
         Some(".spk.xz") => xz(path, file),
         Some(".spk") => Ok(Input { file, kind: c"spk" }),
         Some(".spo") => Ok(Input { file, kind: c"spo" }),
+        Some(".so") => {
+            embedded(file)?.ok_or_else(|| Error::Message("no embedded Superpack archive".into()))
+        }
+        Some(".oba") => Ok(Input { file, kind: c"oba" }),
         _ => Err(Error::Message(
-            "expected a .spo, .spk, or .spk.xz input".into(),
+            "expected a .spo, .spk, .spk.xz, .oba or .so input".into(),
         )),
     }
+}
+
+// Map the exported virtual addresses through a file-backed load segment.
+// Ordinary shared libraries have no archive and are ignored during APK discovery.
+pub fn embedded(mut reader: impl Read) -> Result<Option<Input>> {
+    use elf::{ElfBytes, endian::LittleEndian};
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    let Ok(elf) = ElfBytes::<LittleEndian>::minimal_parse(&bytes) else {
+        return Ok(None);
+    };
+    let Ok(Some((symbols, strings))) = elf.dynamic_symbol_table() else {
+        return Ok(None);
+    };
+    let (mut start, mut end, mut size) = (None, None, None);
+    for sym in symbols {
+        if sym.st_shndx == elf::abi::SHN_UNDEF {
+            continue;
+        }
+        match strings.get_raw(sym.st_name as usize) {
+            Ok(b"_superpack_archive_start") => start = Some(sym.st_value),
+            Ok(b"_superpack_archive_end") => end = Some(sym.st_value),
+            Ok(b"_superpack_archive_size") => size = Some(sym.st_value),
+            _ => {}
+        }
+    }
+    let Some(start) = start else { return Ok(None) };
+    let invalid = || Error::Message("invalid embedded Superpack archive".into());
+    let len = end
+        .and_then(|end| end.checked_sub(start))
+        .or(size)
+        .ok_or_else(invalid)?;
+    if size.is_some_and(|n| n != len) || end.is_some_and(|n| start.checked_add(len) != Some(n)) {
+        return Err(invalid());
+    }
+    for ph in elf.segments().ok_or_else(invalid)? {
+        if ph.p_type != elf::abi::PT_LOAD {
+            continue;
+        }
+        let Some(offset) = start.checked_sub(ph.p_vaddr) else {
+            continue;
+        };
+        let Some(limit) = offset.checked_add(len).filter(|&n| n <= ph.p_filesz) else {
+            continue;
+        };
+        let data = elf
+            .segment_data(&ph)
+            .map_err(|_| invalid())?
+            .get(
+                usize::try_from(offset).map_err(|_| invalid())?
+                    ..usize::try_from(limit).map_err(|_| invalid())?,
+            )
+            .ok_or_else(invalid)?;
+        if !data.starts_with(b"\x00\x01\xc0\x50\x01\xaf\xab\x05") {
+            return Err(invalid());
+        }
+        return Ok(Some(Input {
+            file: spool(data)?,
+            kind: c"spo",
+        }));
+    }
+    Err(invalid())
 }
 
 // Positional reads give stored splits independent cursors in the bundle.

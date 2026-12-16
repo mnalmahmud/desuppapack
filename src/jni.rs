@@ -2,9 +2,9 @@
 use crate::worker::{CHUNK, FINISH, MAX_NAME};
 use jni_sys::{JNIEnv, jbyteArray, jclass, jint, jlong, jstring};
 use std::{
-    collections::HashSet,
     ffi::{CStr, c_char, c_void},
     io::Write,
+    io::{BufRead, BufReader, Read, Seek},
     ptr::null_mut,
 };
 
@@ -55,7 +55,7 @@ unsafe fn write_header(
     title: jstring,
     size: jint,
     wire: &mut impl Write,
-    names: &HashSet<Vec<u8>>,
+    names: &crate::worker::Selection,
 ) -> Result<bool> {
     if title.is_null() || size < 0 {
         return Err("invalid metadata");
@@ -75,7 +75,7 @@ unsafe fn write_header(
         let text = CStr::from_ptr(ptr).to_bytes();
         let result = if usize::try_from(len).ok() != Some(text.len()) {
             Err("invalid name length")
-        } else if !names.is_empty() && !names.contains(text) {
+        } else if !names.accepts(text) {
             Ok(false)
         } else {
             wire.write_all(&len.to_ne_bytes())
@@ -141,9 +141,12 @@ pub fn unpack(
     kind: &CStr,
     wire: &mut impl Write,
     list: bool,
-    names: &HashSet<Vec<u8>>,
+    names: &crate::worker::Selection,
 ) -> Result<()> {
     let (vm, env, translated) = Vm::open(decoder)?;
+    if kind == c"oba" {
+        return openbox(&vm, env, translated, wire, list, names);
+    }
     // SAFETY: The VM owns its registration table until the end of unpack.
     let standard = unsafe {
         registered(
@@ -174,7 +177,7 @@ fn unpack_archive(
     kind: &CStr,
     wire: &mut impl Write,
     list: bool,
-    names: &HashSet<Vec<u8>>,
+    names: &crate::worker::Selection,
 ) -> Result<()> {
     #[cfg(not(target_arch = "x86_64"))]
     let _ = translated;
@@ -269,25 +272,67 @@ fn unpack_archive(
     }
 }
 
-// WhatsApp's AssetDecompressor writes to a directory and has no iterator.
-// Its v129 language packs have a single entry with the name at byte 56.
-fn language_pack(header: &[u8], length: u64) -> Option<(&[u8], jint)> {
-    if header.get(..8)? != b"\x00\x01\xc0\x50\x01\xaf\xab\x05"
-        || header.get(8..12)? != 129u32.to_le_bytes()
-        || header.get(12..16)? != 1u32.to_le_bytes()
-        || header.get(16..24)? != length.to_le_bytes()
+fn emit(wire: &mut impl Write, name: &[u8], payload: &[u8]) -> Result<()> {
+    let size = jint::try_from(payload.len()).map_err(|_| "oversized entry")?;
+    wire.write_all(&u32::try_from(name.len()).unwrap().to_ne_bytes())
+        .and_then(|()| wire.write_all(&size.to_ne_bytes()))
+        .and_then(|()| wire.write_all(name))
+        .and_then(|()| wire.write_all(payload))
+        .and_then(|()| wire.write_all(&[FINISH]))
+        .map_err(|_| "write entry")
+}
+
+struct Asset {
+    name: Vec<u8>,
+    size: usize,
+    checksum: u64,
+}
+
+// AssetDecompressor writes a whole directory. Read the v129 index before
+// invoking it so listing needs no decompression and every output is checked.
+fn asset_index() -> Option<Vec<Asset>> {
+    fn field(input: &mut impl BufRead) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        input
+            .by_ref()
+            .take((MAX_NAME + 1) as u64)
+            .read_until(0, &mut bytes)
+            .ok()?;
+        (bytes.pop() == Some(0)).then_some(bytes)
+    }
+    let file = std::fs::File::from(rustix::io::dup(std::io::stdin()).ok()?);
+    let length = file.metadata().ok()?.len();
+    let mut input = BufReader::new(file);
+    let mut header = [0; 56];
+    input.read_exact(&mut header).ok()?;
+    if &header[..12] != b"\x00\x01\xc0\x50\x01\xaf\xab\x05\x81\0\0\0"
+        || header[16..24] != length.to_le_bytes()
     {
         return None;
     }
-    let fields = header.get(56..)?;
-    let (name, rest) = fields.split_at(fields.iter().position(|&b| b == 0)?);
-    let metadata = &rest[1..];
-    if !name.ends_with(b".pack") || name.contains(&b'/') || name.len() > MAX_NAME {
+    let count = u32::from_le_bytes(header[12..16].try_into().ok()?);
+    if count == 0 || u64::from(count) > (length - 56) / 19 {
         return None;
     }
-    let bytes = metadata.strip_prefix(b"pack\0")?.get(..8)?;
-    let size = u64::from_le_bytes(bytes.try_into().ok()?);
-    Some((name, jint::try_from(size).ok()?))
+    let mut entries = Vec::new();
+    for _ in 0..count {
+        let name = field(&mut input)?;
+        let _kind = field(&mut input)?;
+        if name.is_empty() || name.contains(&b'/') || matches!(name.as_slice(), b"." | b"..") {
+            return None;
+        }
+        let mut data = [0; 16];
+        input.read_exact(&mut data).ok()?;
+        let size = u64::from_le_bytes(data[..8].try_into().ok()?);
+        let checksum = u64::from_le_bytes(data[8..].try_into().ok()?);
+        entries.push(Asset {
+            name,
+            size: jint::try_from(size).ok()?.cast_unsigned() as usize,
+            checksum,
+        });
+    }
+    input.rewind().ok()?;
+    Some(entries)
 }
 
 fn unpack_asset(
@@ -296,23 +341,22 @@ fn unpack_asset(
     translated: bool,
     wire: &mut impl Write,
     list: bool,
-    names: &HashSet<Vec<u8>>,
+    names: &crate::worker::Selection,
 ) -> Result<()> {
     #[cfg(not(target_arch = "x86_64"))]
     let _ = translated;
-    let input = std::io::stdin();
-    let length = rustix::fs::fstat(&input)
-        .map_err(|_| "archive length")?
-        .st_size;
-    let mut header = vec![0; MAX_NAME + 70];
-    let n = rustix::io::pread(&input, header.as_mut_slice(), 0).map_err(|_| "read asset header")?;
-    let (name, size) = language_pack(&header[..n], length.cast_unsigned())
-        .ok_or("unsupported asset archive (expected single-file v129 .pack)")?;
-    if !names.is_empty() && !names.contains(name) {
+    let entries = asset_index().ok_or("unsupported asset archive (expected v129)")?;
+    if list {
+        for entry in entries {
+            emit(wire, &entry.name, &[])?;
+        }
         return Ok(());
     }
-    // SAFETY: The VM owns the class and JNI references. The asset adapter
-    // exposes only stdin and one memory stream retained until worker exit.
+    if !entries.iter().any(|e| names.accepts(&e.name)) {
+        return Ok(());
+    }
+    // SAFETY: The VM owns the JNI references, and closed memory streams
+    // retain their buffers until worker exit. pack_result verifies lengths.
     unsafe {
         let owner = find_class(env, c"com/facebook/superpack/AssetDecompressor")?;
         let jni = &(**env).v1_2;
@@ -320,34 +364,114 @@ fn unpack_asset(
             c"(Landroid/content/res/AssetManager;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;",
             (manager: jclass, path: jstring, kind: jstring, dst: jstring) -> jni_sys::jobjectArray,
             |x| x as jni_sys::jobjectArray);
-        let payload = if list {
-            &[][..]
-        } else {
-            let string = |s: &CStr| (jni.NewStringUTF)(env, s.as_ptr());
-            let path = string(c"/archive");
-            let kind = string(c"spo");
-            let dst = string(c"/out");
-            check_exception(env, "prepare asset")?;
-            if path.is_null() || kind.is_null() || dst.is_null() {
-                return Err("allocation");
-            }
-            let result = decompress(owner.0, path, kind, dst);
-            check_exception(env, "decompress asset")?;
-            if result.is_null() || (jni.GetArrayLength)(env, result) != 1 {
-                return Err("expected one decoded asset");
-            }
-            let len = size.cast_unsigned() as usize;
-            let data = pack_result(name.as_ptr(), name.len(), len);
+        let string = |s: &CStr| (jni.NewStringUTF)(env, s.as_ptr());
+        let path = string(c"/archive");
+        let kind = string(c"spo");
+        let dst = string(c"/out");
+        check_exception(env, "prepare asset")?;
+        if path.is_null() || kind.is_null() || dst.is_null() {
+            return Err("allocation");
+        }
+        let result = decompress(owner.0, path, kind, dst);
+        check_exception(env, "decompress asset")?;
+        if result.is_null()
+            || usize::try_from((jni.GetArrayLength)(env, result)).ok() != Some(entries.len())
+        {
+            return Err("decoded asset count mismatch");
+        }
+        for entry in entries {
+            let name = &entry.name;
+            let data = pack_result(name.as_ptr(), name.len(), entry.size);
             if data.is_null() {
                 return Err("asset name or length mismatch");
             }
-            std::slice::from_raw_parts(data, len)
-        };
-        wire.write_all(&u32::try_from(name.len()).unwrap().to_ne_bytes())
-            .and_then(|()| wire.write_all(&(if list { 0 } else { size }).to_ne_bytes()))
-            .and_then(|()| wire.write_all(name))
-            .and_then(|()| wire.write_all(payload))
-            .and_then(|()| wire.write_all(&[FINISH]))
-            .map_err(|_| "write asset")
+            let payload = std::slice::from_raw_parts(data, entry.size);
+            if xxhash_rust::xxh64::xxh64(payload, 0) != entry.checksum {
+                return Err("asset checksum mismatch");
+            }
+            if names.accepts(name) {
+                emit(wire, name, payload)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg_attr(
+    target_arch = "x86_64",
+    expect(
+        clippy::cast_sign_loss,
+        clippy::cast_possible_truncation,
+        reason = "pass signed JNI arguments in guest registers"
+    )
+)]
+fn openbox(
+    vm: &Vm,
+    env: *mut JNIEnv,
+    translated: bool,
+    wire: &mut impl Write,
+    list: bool,
+    names: &crate::worker::Selection,
+) -> Result<()> {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = translated;
+    let length = rustix::fs::fstat(std::io::stdin())
+        .map_err(|_| "Openbox length")?
+        .st_size;
+    // SAFETY: Native entry pointers are borrowed from the open archive and
+    // consumed before the next call. The handle stays live until close.
+    unsafe {
+        let owner = find_class(env, c"com/whatsapp/superpack/WhatsAppOpenboxArchive")?;
+        #[cfg(target_arch = "x86_64")]
+        let long = |x: usize| jlong::from_ne_bytes(x.to_ne_bytes());
+        let open = method!(vm,env,translated,owner,c"openNative",c"(IJJ)J",(fd:jint,offset:jlong,length:jlong)->jlong,long);
+        let count = method!(vm,env,translated,owner,c"getFileCountNative",c"(J)I",(handle:jlong)->jint,|x:usize|jint::from_le_bytes(x.to_le_bytes()[..4].try_into().unwrap()));
+        let size = method!(vm,env,translated,owner,c"getFileSizeNative",c"(JI)J",(handle:jlong,index:jint)->jlong,long);
+        let ptr = method!(vm,env,translated,owner,c"getFilePtrNative",c"(JI)J",(handle:jlong,index:jint)->jlong,long);
+        let close =
+            method!(vm,env,translated,owner,c"closeNative",c"(J)V",(handle:jlong)->(),|_|());
+        let handle = open(0, 0, length);
+        check_exception(env, "open Openbox")?;
+        if handle == 0 {
+            return Err("invalid Openbox archive");
+        }
+        let result = (|| {
+            let n = count(handle);
+            check_exception(env, "Openbox count")?;
+            if n < 0 {
+                return Err("invalid Openbox count");
+            }
+            for i in 0..n {
+                let name = i.to_string();
+                if !names.accepts(name.as_bytes()) {
+                    continue;
+                }
+                let data = if list {
+                    &[][..]
+                } else {
+                    let len = size(handle, i);
+                    check_exception(env, "Openbox size")?;
+                    let len = jint::try_from(len)
+                        .ok()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or("invalid Openbox length")?;
+                    if len == 0 {
+                        &[][..]
+                    } else {
+                        let address = ptr(handle, i);
+                        check_exception(env, "Openbox data")?;
+                        if address == 0 {
+                            return Err("missing Openbox data");
+                        }
+                        std::slice::from_raw_parts(address as *const u8, len)
+                    }
+                };
+                emit(wire, name.as_bytes(), data)?;
+            }
+            Ok(())
+        })();
+        close(handle);
+        let closed = check_exception(env, "close Openbox");
+        result.and(closed)
     }
 }

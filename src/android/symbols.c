@@ -104,17 +104,39 @@ static int open_without_mode(const char *path, int flags) {
   return dup(STDIN_FILENO);
 }
 
-// AssetDecompressor opens a single output file, then checks its mode.
-// Keep it in memory until the worker has validated and sent the result.
-static char *pack_bytes;
-static char *pack_name;
-static size_t pack_len;
+// open_memstream retains the addresses of data and size until fclose.
+// Keep each record stable for the lifetime of this single-archive worker.
+struct asset {
+  struct asset *next;
+  char *data;
+  size_t size;
+  char name[];
+};
+static struct asset *assets;
+static pthread_mutex_t asset_lock = PTHREAD_MUTEX_INITIALIZER;
 
-const void *pack_result(const void *name, size_t len, size_t size) {
-  if (!pack_name || size != pack_len || strlen(pack_name) != len ||
-      memcmp(pack_name, name, len))
-    return NULL;
-  return pack_bytes;
+static struct asset *asset_for(const char *name, size_t len, int create) {
+  pthread_mutex_lock(&asset_lock);
+  struct asset *a = assets;
+  while (a && (strlen(a->name) != len || memcmp(a->name, name, len)))
+    a = a->next;
+  if (create) {
+    if (a) {
+      errno = EEXIST;
+      a = NULL;
+    } else if ((a = calloc(1, sizeof(*a) + len + 1))) {
+      memcpy(a->name, name, len);
+      a->next = assets;
+      assets = a;
+    }
+  }
+  pthread_mutex_unlock(&asset_lock);
+  return a;
+}
+
+const void *pack_result(const char *name, size_t len, size_t size) {
+  struct asset *a = asset_for(name, len, 0);
+  return a && a->size == size ? a->data : NULL;
 }
 
 static int pack_chmod(const char *path, mode_t mode) {
@@ -124,10 +146,9 @@ static int pack_chmod(const char *path, mode_t mode) {
 }
 
 static FILE *archive_fopen(const char *path, const char *mode) {
-  if (!strncmp(path, "/out/", 5) && !strcmp(mode, "wb") && !pack_name) {
-    pack_name = strdup(path + 5);
-    if (!pack_name) return NULL;
-    return open_memstream(&pack_bytes, &pack_len);
+  if (!strncmp(path, "/out/", 5) && !strcmp(mode, "wb")) {
+    struct asset *a = asset_for(path + 5, strlen(path + 5), 1);
+    return a ? open_memstream(&a->data, &a->size) : NULL;
   }
   if (strcmp(mode, "r") && strcmp(mode, "rb")) {
     errno = EACCES;
@@ -163,7 +184,8 @@ static int checked_vsnprintf(char *s, size_t n, int flags, size_t capacity,
 }
 
 static int archive_stat(const char *path, void *out) {
-  if (!pack_bytes || strncmp(path, "/out/", 5) || strcmp(path + 5, pack_name)) {
+  struct asset *a = strncmp(path, "/out/", 5) ? NULL : asset_for(path + 5, strlen(path + 5), 0);
+  if (!a || !a->data) {
     errno = ENOENT;
     return -1;
   }
@@ -174,11 +196,11 @@ static int archive_stat(const char *path, void *out) {
     uint32_t mode = S_IFREG | 0600;
     memset(out, 0, 128);
     memcpy((char *)out + 16, &mode, sizeof(mode));
-    memcpy((char *)out + 48, &pack_len, sizeof(pack_len));
+    memcpy((char *)out + 48, &a->size, sizeof(a->size));
     return 0;
   }
 #endif
-  *(struct stat *)out = (struct stat){.st_mode = S_IFREG | 0600, .st_size = pack_len};
+  *(struct stat *)out = (struct stat){.st_mode = S_IFREG | 0600, .st_size = a->size};
   return 0;
 }
 

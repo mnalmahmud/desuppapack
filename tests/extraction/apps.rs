@@ -51,9 +51,9 @@ fn latest(package: &str) -> (PathBuf, &'static str) {
     lock.lock().unwrap();
 
     // Redirect URLs expire. Compare the final object's ETag and byte length instead.
-    // WhatsApp ships the decoder in an architecture split outside the base APK.
+    // Request the complete bundle when the decoder lives in an ABI split.
     let format = match package {
-        "com.whatsapp" | "com.whatsapp.w4b" => "XAPK",
+        "com.whatsapp" | "com.whatsapp.w4b" | "com.instagram.barcelona" => "XAPK",
         _ => "APK",
     };
     let url = format!("https://d.apkpure.net/b/{format}/{package}?version=latest");
@@ -92,6 +92,30 @@ fn extract_app(package: &str) {
     let input = format!("app.{ext}");
     std::os::unix::fs::symlink(cached, case.path(&input)).unwrap();
     case.success(&[&input]);
+    if package == "com.instagram.barcelona" {
+        for root in ["app/layouts.bin", "app/strings/default.frsc"] {
+            assert!(has_payload(&case.path(root)), "Threads: empty {root}");
+        }
+    }
+    if matches!(package, "com.whatsapp" | "com.whatsapp.w4b") {
+        let libs = "app/lib/arm64-v8a/libs";
+        assert!(case.entries(libs) > 1);
+        let mut magic = [0; 4];
+        std::io::Read::read_exact(
+            &mut fs::File::open(case.path(&format!("{libs}/libwhatsapp.so"))).unwrap(),
+            &mut magic,
+        )
+        .unwrap();
+        assert_eq!(&magic, b"\x7fELF");
+        assert!(
+            case.path("app/compressed/emojis/emojis/0")
+                .metadata()
+                .unwrap()
+                .len()
+                > 0
+        );
+        assert!(has_payload(&case.path("app/compressed/strings")));
+    }
     assert!(
         has_payload(&case.path("app")),
         "{package}: no decoded files"
@@ -120,6 +144,11 @@ fn facebook() {
 #[test]
 fn instagram() {
     extract_app("com.instagram.android");
+}
+
+#[test]
+fn threads() {
+    extract_app("com.instagram.barcelona");
 }
 
 #[test]

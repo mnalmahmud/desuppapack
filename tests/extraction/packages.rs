@@ -178,8 +178,12 @@ fn selection_uses_the_full_listed_package_path() {
     let case = splits();
     let path = "two/test/nested/second";
     assert_eq!(
-        case.stdout(&["--list", "base.apk", "split.apk", "-i", path]),
-        format!("{path}\n").as_bytes()
+        case.command(&["--list", "base.apk", "split.apk", "-i", path])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
     );
     assert!(!case.path("base").exists());
     case.failure(&["sample.apks", "-i", "nested/second"], "entry not found");
@@ -203,6 +207,7 @@ fn language_pack_uses_the_asset_decoder_from_the_split() {
     header[12] = 1;
     header.extend_from_slice(b"en.pack\0pack\0");
     header.extend_from_slice(&5u64.to_le_bytes());
+    header.extend_from_slice(&xxhash_rust::xxh64::xxh64(b"hello", 0).to_le_bytes());
     let length = header.len() as u64;
     header[16..24].copy_from_slice(&length.to_le_bytes());
     let base = |bytes: &[u8]| case.write("base.apk", apk(&[("assets/strings/en.spo", bytes)]));
@@ -215,10 +220,43 @@ fn language_pack_uses_the_asset_decoder_from_the_split() {
     case.success(&["base.apk", "config.apk", "-i", path]);
     assert_eq!(case.read(&format!("base/{path}")), b"hello");
 
+    *header.last_mut().unwrap() ^= 1;
+    base(&header);
+    case.failure(
+        &["base.apk", "config.apk", "-o", "bad"],
+        "asset checksum mismatch",
+    );
+    assert!(!case.path("bad/strings/en/en.pack").exists());
+
     header[12] = 2;
     base(&header);
     case.failure(
         &["-l", "base.apk", "config.apk"],
         "unsupported asset archive",
+    );
+}
+
+#[test]
+fn directories_and_overlapping_globs_select_each_path_once() {
+    let case = splits();
+    case.success(&[
+        "sample.apks",
+        "-i",
+        "two/",
+        "-i",
+        "*/nested/sec?nd",
+        "-i",
+        "one/test/nested",
+        "-i",
+        "[ot]*/nested/second",
+    ]);
+    assert_eq!(case.entries("sample/two/test"), 3);
+    for dir in ["one", "three"] {
+        assert_eq!(case.entries(&format!("sample/{dir}/test")), 1);
+        assert_eq!(case.read(&format!("sample/{dir}/test/nested/second")), [2]);
+    }
+    case.failure(
+        &["sample.apks", "-o", "none", "-i", "*.absent"],
+        "entry not found",
     );
 }
