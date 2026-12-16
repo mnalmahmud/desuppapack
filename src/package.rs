@@ -2,8 +2,8 @@
 use crate::{
     Args, Error, Result,
     input::{self, Region},
-    output::Output,
     worker,
+    worker::Request,
 };
 use std::{
     collections::VecDeque,
@@ -225,7 +225,7 @@ impl Package {
         Ok(Self { parts, decoder })
     }
 
-    pub fn unpack(self, output: &Output<'_>) -> Result<()> {
+    pub fn unpack(self, output: &Request<'_>) -> Result<()> {
         let parallel = self.parts.len() > 1 || self.parts[0].archives.len() > 1;
         let decoder = self.decoder;
         let jobs = Mutex::new(self.parts);
@@ -236,6 +236,12 @@ impl Package {
                     return Ok(());
                 };
                 let (name, prefix) = part.archives.pop_front().unwrap();
+                if !output.includes_archive(&prefix) {
+                    if part.archives.is_empty() {
+                        queue.pop_front();
+                    }
+                    continue;
+                }
                 let label = format!("{} / {name:?}", part.name);
                 let archive = part.read(&name);
                 if archive.is_err() {
@@ -253,7 +259,7 @@ impl Package {
                 }
             }
         };
-        if !parallel {
+        if !parallel || output.files.is_none() {
             return run();
         }
         std::thread::scope(|scope| {

@@ -2,6 +2,7 @@
 use crate::worker::{CHUNK, FINISH, MAX_NAME};
 use jni_sys::{JNIEnv, jbyteArray, jclass, jint, jlong, jstring};
 use std::{
+    collections::HashSet,
     ffi::{CStr, c_char, c_void},
     io::Write,
     ptr::null_mut,
@@ -53,7 +54,8 @@ unsafe fn write_header(
     title: jstring,
     size: jint,
     wire: &mut impl Write,
-) -> Result<()> {
+    names: &HashSet<Vec<u8>>,
+) -> Result<bool> {
     if title.is_null() || size < 0 {
         return Err("invalid metadata");
     }
@@ -70,13 +72,16 @@ unsafe fn write_header(
             return Err("entry name");
         }
         let text = CStr::from_ptr(ptr).to_bytes();
-        let result = if usize::try_from(len).ok() == Some(text.len()) {
+        let result = if usize::try_from(len).ok() != Some(text.len()) {
+            Err("invalid name length")
+        } else if !names.is_empty() && !names.contains(text) {
+            Ok(false)
+        } else {
             wire.write_all(&len.to_ne_bytes())
                 .and_then(|()| wire.write_all(&size.to_ne_bytes()))
                 .and_then(|()| wire.write_all(text))
+                .map(|()| true)
                 .map_err(|_| "write header")
-        } else {
-            Err("invalid name length")
         };
         (jni.ReleaseStringUTFChars)(env, title, ptr);
         result
@@ -107,31 +112,46 @@ macro_rules! method {
     }};
 }
 
-pub fn unpack(decoder: VmPtr, kind: &CStr, wire: &mut impl Write) -> Result<()> {
+unsafe fn check_exception(env: *mut JNIEnv, what: &'static str) -> Result<()> {
+    // SAFETY: The caller keeps the JNI environment alive for this thread.
+    unsafe {
+        let jni = &(**env).v1_2;
+        if (jni.ExceptionCheck)(env) {
+            (jni.ExceptionClear)(env);
+            return Err(what);
+        }
+        Ok(())
+    }
+}
+
+unsafe fn find_class(env: *mut JNIEnv, name: &'static CStr) -> Result<(jclass, &'static CStr)> {
+    // SAFETY: The caller owns the JNI environment and its local frame.
+    unsafe {
+        let owner = ((**env).v1_2.FindClass)(env, name.as_ptr());
+        check_exception(env, "FindClass")?;
+        if owner.is_null() {
+            return Err("missing class");
+        }
+        Ok((owner, name))
+    }
+}
+
+pub fn unpack(
+    decoder: VmPtr,
+    kind: &CStr,
+    wire: &mut impl Write,
+    list: bool,
+    names: &HashSet<Vec<u8>>,
+) -> Result<()> {
     let (vm, env, translated) = Vm::open(decoder)?;
     #[cfg(not(target_arch = "x86_64"))]
     let _ = translated;
     // SAFETY: Vm outlives the JNI environment, local frames and registered calls.
     unsafe {
         let jni = &(**env).v1_2;
-        let check = |what| {
-            if (jni.ExceptionCheck)(env) {
-                (jni.ExceptionClear)(env);
-                Err(what)
-            } else {
-                Ok(())
-            }
-        };
-        let class = |name: &'static CStr| -> Result<_> {
-            let owner = (jni.FindClass)(env, name.as_ptr());
-            check("FindClass")?;
-            if owner.is_null() {
-                return Err("missing class");
-            }
-            Ok((owner, name))
-        };
-        let archive = class(c"com/facebook/superpack/SuperpackArchive")?;
-        let file = class(c"com/facebook/superpack/SuperpackFile")?;
+        let check = |what| check_exception(env, what);
+        let archive = find_class(env, c"com/facebook/superpack/SuperpackArchive")?;
+        let file = find_class(env, c"com/facebook/superpack/SuperpackFile")?;
         #[cfg(target_arch = "x86_64")]
         let long = |x: usize| jlong::from_ne_bytes(x.to_ne_bytes());
         let open = method!(vm, env, translated, archive, c"readNative", c"(Ljava/lang/String;Ljava/lang/String;J)J",
@@ -177,12 +197,14 @@ pub fn unpack(decoder: VmPtr, kind: &CStr, wire: &mut impl Write) -> Result<()> 
                     (jni.PopLocalFrame)(env, null_mut());
                     return status.and(Err("no file"));
                 }
-                let entry = (|| -> Result<()> {
+                let entry = (|| -> Result<bool> {
                     let title = name(entry_id);
                     check("name")?;
-                    let size = length(entry_id);
+                    let size = if list { 0 } else { length(entry_id) };
                     check("length")?;
-                    write_header(env, title, size, wire)?;
+                    if !write_header(env, title, size, wire, names)? {
+                        return Ok(false);
+                    }
                     let mut pos = 0;
                     while pos < size {
                         let count = (size - pos).min(chunk);
@@ -194,12 +216,16 @@ pub fn unpack(decoder: VmPtr, kind: &CStr, wire: &mut impl Write) -> Result<()> 
                             .map_err(|_| "write payload")?;
                         pos += count;
                     }
-                    Ok(())
+                    Ok(true)
                 })();
                 close_file(entry_id);
                 let closed = check("close entry");
                 (jni.PopLocalFrame)(env, null_mut());
-                entry.and(closed)?;
+                let emitted = entry?;
+                closed?;
+                if !emitted {
+                    continue;
+                }
                 wire.write_all(&[FINISH])
                     .and_then(|()| wire.flush())
                     .map_err(|_| "flush")?;

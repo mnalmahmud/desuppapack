@@ -67,8 +67,7 @@ impl<'a> Output<'a> {
         }
     }
 
-    pub fn begin(&self, prefix: &str, name: &[u8]) -> Entry<'_, 'a> {
-        let name = [prefix.as_bytes(), name].concat();
+    pub fn begin(&self, name: Vec<u8>) -> Entry<'_, 'a> {
         let file = name
             .split(|&b| b == b'/')
             .try_for_each(Self::check_name)
@@ -212,7 +211,7 @@ mod tests {
             "a\0b",
         ];
         for name in invalid {
-            output.begin("", name.as_bytes()).finish();
+            output.begin(name.as_bytes().to_vec()).finish();
             assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "{name:?}");
         }
         assert_eq!(output.counts().failed, invalid.len());
@@ -225,7 +224,7 @@ mod tests {
         let mut report = |_: Event<'_>| {};
         let output = Output::create(&root, &mut report).unwrap();
         std::os::unix::fs::symlink(base.path(), root.join("link")).unwrap();
-        output.begin("", b"link/leak").finish();
+        output.begin(b"link/leak".to_vec()).finish();
         assert!(!base.path().join("leak").exists());
         assert_eq!(output.counts().failed, 1);
     }
@@ -237,7 +236,7 @@ mod tests {
         let mut report = |_: Event<'_>| {};
         let output = Output::create(&root, &mut report).unwrap();
         for data in [b"one", b"two"] {
-            let mut entry = output.begin("nested/", b"file");
+            let mut entry = output.begin(b"nested/file".to_vec());
             entry.write(data);
             entry.finish();
         }

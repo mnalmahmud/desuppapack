@@ -59,6 +59,10 @@ static jint file_length(JNIEnv *env, jclass type, jlong file) {
 
 static void read_bytes(JNIEnv *env, jclass type, jlong file, jint offset,
                        jint length, jbyteArray output, jint start) {
+#ifdef TRAP_FIRST_READ
+  if (file == 1)
+    __builtin_trap();
+#endif
   jbyte byte = (jbyte)file;
   (*env)->SetByteArrayRegion(env, output, start, 1, &byte);
 }

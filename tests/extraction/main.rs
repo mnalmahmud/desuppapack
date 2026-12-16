@@ -136,3 +136,29 @@ fn worker_configuration_does_not_override_cli_arguments() {
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
 }
+
+#[test]
+fn listing_and_selection_skip_unwanted_reads() {
+    let case = Case::new();
+    case.decoder(&["-DTRAP_FIRST_READ"]);
+    case.write("a.spk", []);
+    let result = case
+        .command(&["-l", "a.spk", "-d", "decoder.so"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"first\nnested/second\nempty\n");
+    assert!(!case.path("a").exists());
+    case.success(&[
+        "a.spk",
+        "-d",
+        "decoder.so",
+        "-i",
+        "nested/second",
+        "--include",
+        "empty",
+    ]);
+    assert!(!case.path("a/first").exists());
+    assert_eq!(case.read("a/nested/second"), [2]);
+    assert_eq!(case.read("a/empty"), b"");
+}

@@ -48,6 +48,12 @@ struct Args {
     /// Superpack archive, APK, APK bundle, or a set of split APKs.
     #[arg(required = true, value_name = "INPUT")]
     inputs: Vec<PathBuf>,
+    /// Print entry paths without writing files.
+    #[arg(short, long, conflicts_with = "output")]
+    list: bool,
+    /// Select an exact path from --list. Repeat for multiple files.
+    #[arg(short, long, value_name = "PATH")]
+    include: Vec<std::ffi::OsString>,
     /// Destination (defaults to the first input without its suffix).
     #[arg(short, long, value_name = "DIRECTORY")]
     output: Option<PathBuf>,
@@ -100,7 +106,9 @@ fn extract(
     console: &mut Console<impl Write + Send>,
 ) -> Result<ExitCode> {
     let start = Instant::now();
-    if console.interactive {
+    if args.list {
+        console.interactive = false;
+    } else if console.interactive {
         console.event(Event::Saved(0));
     } else {
         console.line(format_args!(
@@ -109,10 +117,16 @@ fn extract(
         ));
     }
     let mut report = |event: Event<'_>| console.event(event);
+    let create = |report| -> Result<_> {
+        let output = (!args.list)
+            .then(|| Output::create(destination, report))
+            .transpose()?;
+        Ok(worker::Request::new(output, &args.include))
+    };
     let output;
     let result = if package::supported(&args.inputs[0]) {
         let package = package::Package::open(args)?;
-        output = Output::create(destination, &mut report)?;
+        output = create(&mut report)?;
         package.unpack(&output)
     } else {
         let path = args
@@ -121,8 +135,14 @@ fn extract(
             .unwrap_or_else(|| args.inputs[0].with_file_name("libsuperpack-jni.so"));
         let archive = input::archive(&args.inputs[0])?;
         let decoder = worker::open(&path)?;
-        output = Output::create(destination, &mut report)?;
+        output = create(&mut report)?;
         worker::extract(&decoder, &archive, &output, "")
+    };
+    let result = result.and_then(|()| output.check_matches());
+    let Some(output) = output.files else {
+        result?;
+        io::stdout().flush()?;
+        return Ok(ExitCode::SUCCESS);
     };
     let counts = output.counts();
     if counts.saved == 0 && (result.is_err() || counts.failed > 0) {

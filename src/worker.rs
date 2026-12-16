@@ -1,12 +1,16 @@
 use crate::{Error, Result, input::Input, output::Output};
 use std::{
+    collections::HashSet,
+    ffi::{OsStr, OsString},
     fs::File,
     io::{self, BufReader, BufWriter, Read, Write},
+    os::unix::ffi::OsStrExt,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::process::CommandExt,
     },
     process::{Command, ExitCode, Stdio},
+    sync::Mutex,
 };
 
 pub fn open(path: &std::path::Path) -> Result<File> {
@@ -26,12 +30,56 @@ pub const MAX_NAME: usize = 16384;
 
 pub const ARCHIVE_KIND: &str = "DESUPPAPACK_WORKER_KIND";
 
+const LIST: &str = "DESUPPAPACK_LIST";
+const INCLUDE: &str = "DESUPPAPACK_INCLUDE_";
+
+pub struct Request<'a> {
+    pub files: Option<Output<'a>>,
+    paths: &'a [OsString],
+    missing: Mutex<HashSet<&'a [u8]>>,
+}
+
+impl<'a> Request<'a> {
+    pub fn new(files: Option<Output<'a>>, paths: &'a [OsString]) -> Self {
+        Self {
+            files,
+            paths,
+            missing: Mutex::new(paths.iter().map(|p| p.as_bytes()).collect()),
+        }
+    }
+
+    fn names<'b>(&'b self, prefix: &'b str) -> impl Iterator<Item = &'b [u8]> {
+        self.paths
+            .iter()
+            .filter_map(move |p| p.as_bytes().strip_prefix(prefix.as_bytes()))
+    }
+
+    pub fn includes_archive(&self, prefix: &str) -> bool {
+        self.paths.is_empty() || self.names(prefix).next().is_some()
+    }
+
+    pub fn check_matches(&self) -> Result<()> {
+        if let Some(name) = self.missing.lock().unwrap().iter().min() {
+            return Err(Error::Message(format!(
+                "entry not found: {}",
+                crate::quoted(OsStr::from_bytes(name))
+            )));
+        }
+        Ok(())
+    }
+}
+
 pub fn run(kind: &std::ffi::OsStr) -> ExitCode {
     let kind = match kind.to_str() {
         Some("spo") => c"spo",
         Some("spk") => c"spk",
         _ => return ExitCode::FAILURE,
     };
+    let list = std::env::var_os(LIST).is_some();
+    let names: HashSet<_> = std::env::vars_os()
+        .filter(|(key, _)| key.as_bytes().starts_with(INCLUDE.as_bytes()))
+        .map(|(_, value)| value.into_encoded_bytes())
+        .collect();
     if let Err(error) = crate::sandbox::restrict() {
         eprintln!("sandbox setup failed (requires seccomp): {error}");
         return ExitCode::FAILURE;
@@ -46,7 +94,7 @@ pub fn run(kind: &std::ffi::OsStr) -> ExitCode {
     };
     // SAFETY: prepare installed the dedicated pipe and restrict checked its type.
     let mut wire = BufWriter::with_capacity(CHUNK, unsafe { File::from_raw_fd(4) });
-    if let Err(error) = crate::jni::unpack(entry, kind, &mut wire) {
+    if let Err(error) = crate::jni::unpack(entry, kind, &mut wire, list, &names) {
         eprintln!("decoder: {error}");
         return ExitCode::FAILURE;
     }
@@ -62,7 +110,19 @@ fn number(reader: &mut impl Read) -> io::Result<usize> {
     Ok(u32::from_ne_bytes(bytes) as usize)
 }
 
-fn receive(mut reader: impl Read, output: &Output<'_>, prefix: &str) -> io::Result<()> {
+fn finish(reader: &mut impl Read) -> io::Result<()> {
+    let mut marker = [0];
+    reader.read_exact(&mut marker)?;
+    if marker != [FINISH] {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid close marker",
+        ));
+    }
+    Ok(())
+}
+
+fn receive(mut reader: impl Read, output: &Request<'_>, prefix: &str) -> io::Result<()> {
     let mut buf = vec![0; CHUNK];
     loop {
         let len = number(&mut reader)?;
@@ -80,18 +140,40 @@ fn receive(mut reader: impl Read, output: &Output<'_>, prefix: &str) -> io::Resu
             break;
         }
         reader.read_exact(&mut buf[..len])?;
-        let mut entry = output.begin(prefix, &buf[..len]);
-        while remaining > 0 {
-            let n = remaining.min(buf.len());
-            reader.read_exact(&mut buf[..n])?;
-            entry.write(&buf[..n]);
-            remaining -= n;
-        }
-        reader.read_exact(&mut buf[..1])?;
-        if buf[0] != FINISH {
+        let name = [prefix.as_bytes(), &buf[..len]].concat();
+        // Enforce the selection independently of the sandboxed decoder.
+        if (!output.paths.is_empty() && !output.paths.iter().any(|p| p.as_bytes() == name))
+            || (output.files.is_none() && remaining != 0)
+        {
             break;
         }
-        entry.finish();
+        if !output.paths.is_empty() {
+            output.missing.lock().unwrap().remove(name.as_slice());
+        }
+        if let Some(files) = &output.files {
+            let mut entry = files.begin(name);
+            while remaining > 0 {
+                let n = remaining.min(buf.len());
+                reader.read_exact(&mut buf[..n])?;
+                entry.write(&buf[..n]);
+                remaining -= n;
+            }
+            finish(&mut reader)?;
+            entry.finish();
+        } else {
+            finish(&mut reader)?;
+            let path = OsStr::from_bytes(&name);
+            let mut stdout = io::stdout().lock();
+            if path
+                .to_str()
+                .is_none_or(|s| s.chars().any(char::is_control))
+            {
+                writeln!(stdout, "{}", crate::quoted(path))?;
+            } else {
+                stdout.write_all(&name)?;
+                stdout.write_all(b"\n")?;
+            }
+        }
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidData,
@@ -140,7 +222,7 @@ impl Read for Pipes {
     }
 }
 
-pub fn extract(decoder: &File, input: &Input, output: &Output<'_>, prefix: &str) -> Result<()> {
+pub fn extract(decoder: &File, input: &Input, output: &Request<'_>, prefix: &str) -> Result<()> {
     let decoder = readonly(decoder)?;
     let fd = decoder.as_raw_fd();
     let mut cmd = Command::new("/proc/self/exe");
@@ -149,6 +231,12 @@ pub fn extract(decoder: &File, input: &Input, output: &Output<'_>, prefix: &str)
         .stdin(readonly(&input.file)?)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if output.files.is_none() {
+        cmd.env(LIST, "1");
+    }
+    for (i, name) in output.names(prefix).enumerate() {
+        cmd.env(format!("{INCLUDE}{i}"), OsStr::from_bytes(name));
+    }
     // SAFETY: No allocation or locks in the child before exec. Keep decoder alive through spawn.
     unsafe {
         cmd.pre_exec(move || crate::sandbox::prepare(fd));
@@ -197,7 +285,10 @@ mod tests {
         let root = dir.path().join("out");
         let mut report = |_: crate::output::Event<'_>| {};
         let output = Output::create(&root, &mut report).unwrap();
-        assert!(receive(wire, &output, "").is_err(), "{wire:?}");
+        assert!(
+            receive(wire, &Request::new(Some(output), &[]), "").is_err(),
+            "{wire:?}"
+        );
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
     }
 

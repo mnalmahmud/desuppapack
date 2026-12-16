@@ -188,3 +188,22 @@ fn duplicate_zip_names_are_rejected_before_discovery() {
     }
     reject(bytes, "duplicate ZIP");
 }
+
+#[test]
+fn selection_uses_the_full_listed_package_path() {
+    let case = splits();
+    let path = "two/test/nested/second";
+    let result = case
+        .command(&["--list", "base.apk", "split.apk", "-i", path])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, format!("{path}\n").as_bytes());
+    assert!(!case.path("base").exists());
+    case.failure(&["sample.apks", "-i", "nested/second"], "entry not found");
+    assert!(!case.path("sample").exists());
+    case.success(&["sample.apks", "-i", path]);
+    assert_eq!(case.read(&format!("sample/{path}")), [2]);
+    assert!(!case.path("sample/one").exists());
+    assert!(!case.path("sample/two/test/first").exists());
+}
