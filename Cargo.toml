@@ -1,0 +1,32 @@
+[package]
+name = "desuppapack"
+version = "0.1.0"
+edition = "2024"
+authors = ["Muhtasham Nawr al-Mahmud"]
+license = "MIT"
+keywords = ["superpack", "android", "apk", "extraction"]
+categories = ["command-line-utilities", "compression"]
+description = "Superpack archive extractor for authorized vulnerability research on Meta and other Android apps"
+repository = "https://github.com/mnalmahmud/desuppapack"
+
+[dependencies]
+clap = { version = "4", default-features = false, features = ["derive", "help", "std", "suggestions", "usage"] }
+elf_loader = { version = "=0.19.1", default-features = false, features = ["std", "version"] }
+jni-sys = "0.4.1"
+getrandom = "0.4"
+libc = "0.2"
+lzma-rust2 = { version = "0.21", default-features = false, features = ["std", "xz"] }
+rustix = { version = "1.1.4", features = ["fs", "event"] }
+seccompiler = "0.5"
+tempfile = "3"
+thiserror = "2"
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true

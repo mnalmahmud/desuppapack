@@ -1,0 +1,64 @@
+--- a/libc/bionic/fortify.cpp
++++ b/libc/bionic/fortify.cpp
+@@ -56,4 +56,5 @@
+  */
+ 
++#if 0
+ #include <poll.h>
+ #include <stdarg.h>
+@@ -94,4 +95,5 @@
+ }
+ 
++#endif
+ char* __fgets_chk(char* dst, int supplied_size, FILE* stream, size_t dst_len_from_compiler) {
+   __check_buffer_access("fgets", "write into", supplied_size, dst_len_from_compiler);
+@@ -109,4 +111,5 @@
+ }
+ 
++#if 0
+ size_t __fwrite_chk(const void* buf, size_t size, size_t count, FILE* stream, size_t buf_size) {
+   unsigned long total;
+@@ -279,4 +282,5 @@
+ }
+ 
++#endif
+ char* __strchr_chk(const char* p, int ch, size_t s_len) {
+   for (;; ++p, s_len--) {
+@@ -293,4 +297,5 @@
+ }
+ 
++#if 0
+ // strcpy is performance-critical enough that we have assembler __strcpy_chk implementations.
+ // This function is used to give better diagnostics than we can easily do from assembler.
+@@ -349,4 +354,5 @@
+ }
+ 
++#endif
+ // Runtime implementation of __builtin____strncpy_chk (used directly by compiler, not in headers).
+ extern "C" char* __strncpy_chk(char* dst, const char* src, size_t len, size_t dst_len) {
+@@ -384,4 +390,5 @@
+ }
+ 
++#if 0
+ char* __strrchr_chk(const char* p, int ch, size_t s_len) {
+   for (const char* save = nullptr;; ++p, s_len--) {
+@@ -496,2 +503,3 @@
+   return mempcpy(dst, src, count);
+ }
++#endif
+--- a/libc/include/bits/struct_file.h
++++ b/libc/include/bits/struct_file.h
+@@ -29,8 +29,4 @@
+ #pragma once
+ 
+-#include <sys/cdefs.h>
+-
+-__BEGIN_DECLS
+-
+ /** The opaque structure implementing `FILE`. Do not make any assumptions about its content. */
+ struct __sFILE {
+@@ -41,4 +37,2 @@
+ #endif
+ } __attribute__((__aligned__(sizeof(void*))));
+-
+-__END_DECLS

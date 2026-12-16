@@ -1,0 +1,139 @@
+[env]
+CARGO_BUILD_TARGET = "{{env.ARCH | default(value=exec(command='uname -m'))}}-unknown-linux-musl"
+
+[tools]
+"aqua:rust-cross/cargo-zigbuild" = "0.25.0"
+python = "3.15.2"
+rust = { version = "1.100.1", targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"] }
+zig = "0.17.1"
+
+[tasks.sources]
+hide = true
+quiet = true
+run = '''
+set -eu
+arch=${CARGO_BUILD_TARGET%%-*}
+case "$arch" in
+    x86_64|aarch64) ;;
+    *) echo "Unsupported architecture" >&2; exit 2 ;;
+esac
+
+# Git links cannot mix this project's SHA-256 IDs with upstream SHA-1 IDs.
+mkdir -p vendor
+exec 9<vendor
+python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+
+checkout() {
+    repo=vendor/$1
+    patch="$PWD/patches/$1.patch"
+    url=$2
+    revision=$3
+    shift 3
+    if [ ! -e "$repo/.git" ]; then
+        git init -q --object-format=sha1 "$repo"
+    fi
+    if [ "$(git -C "$repo" rev-parse --verify -q HEAD)" = "$revision" ]; then
+        return
+    fi
+    git -C "$repo" fetch -q --depth=1 --no-tags "$url" "$revision"
+    if [ -f "$patch" ] && git -C "$repo" apply --reverse --check "$patch" 2>/dev/null; then
+        git -C "$repo" apply --reverse "$patch"
+    fi
+    if [ "$#" -gt 0 ]; then
+        git -C "$repo" sparse-checkout set --no-cone "$@"
+    fi
+    git -C "$repo" checkout -q --detach "$revision"
+}
+
+checkout bionic https://android.googlesource.com/platform/bionic 731631f300090436d7f5df80d50b6275c8c60a93 \
+    /libc/bionic/fortify.cpp /libc/include/bits/struct_file.h
+checkout libhybris https://github.com/libhybris/libhybris.git 7079712a42ea2754adf747e70c6cc75764c8596e \
+    /LICENSE.Apache2 '/hybris/common/hooks*' /hybris/common/logging.h /hybris/common/sysconf.c
+checkout libjnivm https://github.com/ChristopherHX/libjnivm.git f24b98c198fcc5c59a68d1efadd3f5791eb01c2e
+if [ "$arch" = x86_64 ]; then
+    checkout native-bridge-support https://android.googlesource.com/platform/frameworks/libs/native_bridge_support 3d6ed1bcc2f0be54f92cf40458253647e8891176 \
+        /guest_state/include/native_bridge_support/arm64/guest_state/guest_state_cpu_state.h
+    checkout digitalis https://github.com/DigitalisX64/platform_frameworks_libs_binary_translation 8d41ecf7d6f07191da6430ad86317fcb5b61d4be \
+        /base/ /guest_state/ /kernel_api/include/ /runtime/runtime_library/ /runtime_primitives/ \
+        /cpu_emulation/assembler/ /cpu_emulation/code_gen_lib/ /cpu_emulation/decoder/include/ \
+        /cpu_emulation/interpreter/ /cpu_emulation/lite_translator/
+fi
+'''
+
+[tasks.build]
+depends = ["sources"]
+description = "Build, verify and package the static CLI"
+run = '''
+set -eu
+cargo zigbuild --target "$CARGO_BUILD_TARGET" --release --locked
+target=${CARGO_TARGET_DIR:-target}
+release=$target/$CARGO_BUILD_TARGET/release
+binary=$release/desuppapack
+tags=$(readelf -lWd "$binary")
+if printf '%s\n' "$tags" | grep -E 'INTERP|NEEDED'; then
+    echo "Unexpected dynamic dependency in $binary" >&2
+    exit 1
+fi
+name=desuppapack-${CARGO_BUILD_TARGET%%-*}-linux-musl
+mkdir -p "$target/dist"
+stage=$(mktemp -d "$target/dist/.stage.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+licenses="$stage/licenses"
+mkdir "$licenses"
+cp LICENSE README.md "$binary" "$stage/"
+
+# Keep license material outside the executable. Use the resolved target graph.
+cargo metadata --locked --offline --format-version 1 --filter-platform "$CARGO_BUILD_TARGET" |
+python3 -c '
+import json, sys
+from pathlib import Path
+texts = {}
+for crate in json.load(sys.stdin)["packages"]:
+    if not crate["source"]:
+        continue
+    label = "{name} {version} ({license})".format(**crate)
+    print(label)
+    for path in sorted(Path(crate["manifest_path"]).parent.iterdir()):
+        if path.is_file() and path.name.startswith(("LICENSE", "COPYRIGHT", "COPYING", "NOTICE", "UNLICENSE")):
+            texts.setdefault(path.read_text().strip(), []).append(label)
+for text, labels in texts.items():
+    print("", *labels, text, sep="\n")
+' > "$licenses/crates.txt"
+
+zig_root=$(dirname "$(realpath "$(command -v zig)")")
+cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$licenses/"
+cp "$zig_root/LICENSE" "$licenses/zig.txt"
+cp "$zig_root/lib/libc/musl/COPYRIGHT" "$licenses/musl.txt"
+for lib in libcxx libcxxabi libunwind; do
+    cp "$zig_root/lib/$lib/LICENSE.TXT" "$licenses/$lib.txt"
+done
+cp vendor/libjnivm/LICENSE "$licenses/libjnivm.txt"
+cp vendor/libhybris/LICENSE.Apache2 "$licenses/Apache-2.0.txt"
+for file in vendor/bionic/libc/bionic/fortify.cpp vendor/bionic/libc/include/bits/struct_file.h; do
+    sed '/^#/,$d' "$file"
+done > "$licenses/bionic.txt"
+{
+    echo 'Apache-2.0: libhybris hooks and sysconf, libjnivm JNI header'
+    grep -h 'Copyright' vendor/libhybris/hybris/common/hooks*.[ch] \
+        vendor/libhybris/hybris/common/logging.h vendor/libhybris/hybris/common/sysconf.c \
+        vendor/libjnivm/include/jni.h | sort -u
+    if [ "${CARGO_BUILD_TARGET%%-*}" = x86_64 ]; then
+        echo 'Apache-2.0: Digitalis and Android native bridge support'
+        grep -rhE '^( [*]|//) Copyright' vendor/digitalis vendor/native-bridge-support/guest_state/include | sort -u
+    fi
+} > "$licenses/android.txt"
+
+tar --transform="s,^,$name/," --mtime=@0 --owner=0 --group=0 --sort=name \
+    -czf "$stage/$name.tar.gz" -C "$stage" desuppapack LICENSE README.md licenses
+mv "$stage/$name.tar.gz" "$target/dist/"
+(cd "$target/dist" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+'''
+
+[tasks.test]
+depends = ["sources"]
+description = "Test extraction with synthetic inputs and the latest Meta apps"
+run = '''
+set -eu
+ulimit -c 0
+cargo-zigbuild test --release --target "$CARGO_BUILD_TARGET" --locked
+'''

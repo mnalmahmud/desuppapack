@@ -1,0 +1,7 @@
+/vendor
+/target
+*.apk
+*.apkm
+*.apks
+*.xapk
+libsuperpack-jni.so

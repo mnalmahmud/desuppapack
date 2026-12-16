@@ -1,0 +1,20 @@
+--- a/base/include/berberis/base/arena_alloc.h
++++ b/base/include/berberis/base/arena_alloc.h
+@@ -1,2 +1,3 @@
++// Modified by desuppapack to check arena bounds before pointer arithmetic.
+ /*
+  * Copyright (C) 2015 The Android Open Source Project
+@@ -92,5 +93,5 @@
+     // Allocate in current block.
+     auto res = AlignUp(current_, align);
+-    if (res + size <= end_) {
++    if (res && res <= end_ && size <= static_cast<size_t>(end_ - res)) {
+       // Fits in the current block.
+       current_ = res + size;
+@@ -103,5 +104,5 @@
+       auto new_current = res + size;
+ 
+-      if (end_ - current_ < blocks_->data_end() - new_current) {
++      if (!current_ || end_ - current_ < blocks_->data_end() - new_current) {
+         // Current block has less space left than the new one.
+         current_ = new_current;

@@ -1,0 +1,243 @@
+#include <jni.h>
+#include <stddef.h>
+
+#ifdef WITH_TLS
+__thread int decoder_tls = 1;
+#endif
+static jlong current;
+
+static jlong read_archive(JNIEnv *env, jclass type, jstring path, jstring kind,
+                          jlong offset) {
+  current = 0;
+  const char *text = (*env)->GetStringUTFChars(env, kind, NULL);
+  if (!text)
+    return 0;
+#ifdef CRASH
+  int valid = text[2] == 'k';
+#else
+  int valid = text[2] == 'k' || text[2] == 'o';
+#endif
+  (*env)->ReleaseStringUTFChars(env, kind, text);
+  return valid;
+}
+
+static jboolean is_empty(JNIEnv *env, jclass type, jlong archive) {
+  return current == 3;
+}
+
+static jlong next_file(JNIEnv *env, jclass type, jlong archive) {
+  return ++current;
+}
+static void fail_close(JNIEnv *env, jclass type) {
+  (*env)->ThrowNew(env, type, "synthetic close failure");
+}
+
+static void close_archive(JNIEnv *env, jclass type, jlong archive) {
+#ifdef BAD_ARCHIVE_CLOSE
+  fail_close(env, type);
+#endif
+}
+
+static jstring file_name(JNIEnv *env, jclass type, jlong file) {
+#if defined(WRITE_CONFLICT)
+  const char *names[] = {"first", "first/blocked", "last"};
+#elif defined(CRASH)
+  const char *names[] = {"first", "unfinished", "last"};
+#else
+  const char *names[] = {"first", "nested/second", "empty"};
+#endif
+  return (*env)->NewStringUTF(env, names[file - 1]);
+}
+
+static jint file_length(JNIEnv *env, jclass type, jlong file) {
+#if !defined(WRITE_CONFLICT) && !defined(CRASH)
+  if (file == 3)
+    return 0;
+#endif
+  return 1;
+}
+
+static void read_bytes(JNIEnv *env, jclass type, jlong file, jint offset,
+                       jint length, jbyteArray output, jint start) {
+  jbyte byte = (jbyte)file;
+  (*env)->SetByteArrayRegion(env, output, start, 1, &byte);
+}
+
+static void close_file(JNIEnv *env, jclass type, jlong file) {
+#ifdef CRASH
+  if (file == 2)
+    __builtin_trap();
+#endif
+#ifdef BAD_FILE_CLOSE
+  if (file == 2)
+    fail_close(env, type);
+#endif
+}
+
+#ifdef CHECK_STDIO
+static int read_cookie(void *data, char *buf, int n) {
+  if (!n)
+    return 0;
+  buf[0] = *(char *)data;
+  return 1;
+}
+static int write_cookie(void *data, const char *buf, int n) {
+  if (n)
+    *(char *)data = buf[0];
+  return n;
+}
+static long seek_cookie(void *data, long offset, int whence) {
+  if (whence || offset < 0)
+    return -1;
+  *(char *)data = (char)offset;
+  return offset;
+}
+static int close_cookie(void *data) {
+  ++*(char *)data;
+  return 0;
+}
+static int check_cookie(void) {
+  extern void *funopen(const void *, int (*)(void *, char *, int),
+                       int (*)(void *, const char *, int),
+                       long (*)(void *, long, int), int (*)(void *));
+  extern size_t fread(void *, size_t, size_t, void *);
+  extern size_t fwrite(const void *, size_t, size_t, void *);
+  extern int fseek(void *, long, int);
+  extern int fclose(void *);
+  char data = 0, byte = 0;
+  void *stream = funopen(&data, read_cookie, NULL, seek_cookie, close_cookie);
+  if (!stream || fseek(stream, 42, 0) || fread(&byte, 1, 1, stream) != 1 ||
+      byte != 42 || fclose(stream) || data != 43)
+    return 0;
+  stream = funopen(&data, NULL, write_cookie, NULL, NULL);
+  return stream && fwrite("x", 1, 1, stream) == 1 && !fclose(stream) &&
+         data == 'x';
+}
+
+static int isolated;
+__attribute__((constructor)) static void check_isolation(void) {
+  extern void *fopen(const char *, const char *);
+  extern int fclose(void *);
+  extern int __open_2(const char *, int);
+  extern int close(int);
+  void *stream = fopen("/archive", "rb");
+  int fd = __open_2("/archive", 0);
+  isolated = stream && !fclose(stream) && fd >= 0 && !close(fd) &&
+             __open_2("private.txt", 0) < 0 && __open_2("/archive", 1) < 0 &&
+             !fopen("private.txt", "r") && !fopen("created.txt", "w") &&
+             !fopen("/archive", "r+");
+}
+#endif
+
+#ifdef ARM_CALLBACKS
+extern void *memcpy(void *, const void *, size_t);
+extern void *memset(void *, int, size_t);
+extern int pthread_create(unsigned long *, const void *, void *(*)(void *),
+                          void *);
+extern void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
+extern int pthread_once(int *, void (*)(void));
+static int once, initialized;
+static void initialize(void) { ++initialized; }
+static int done, values[] = {2, 1};
+static int compare(const void *a, const void *b) {
+  return *(const int *)a - *(const int *)b;
+}
+static unsigned identity(unsigned x) { return x; }
+static unsigned plus_one(unsigned x) { return x + 1; }
+static unsigned (*volatile steps[])(unsigned) = {identity, plus_one};
+static void *sort_thread(void *arg) {
+  // Alternate two guest branch targets and cross the host boundary via qsort.
+  volatile unsigned sum = 0;
+  unsigned char src[32], dst[34];
+  for (unsigned i = 0; i < 256; ++i) {
+    // Include zero-length and unaligned operations, plus the ABI return value.
+    size_t n = i % sizeof(src);
+    if (memset(src, 0x1ab, sizeof(src)) != src ||
+        memset(dst, -1, sizeof(dst)) != dst ||
+        memcpy(dst + 1, src + 1, n) != dst + 1 || dst[0] != 0xff ||
+        dst[n + 1] != 0xff || (n && (dst[1] != 0xab || dst[n] != 0xab)))
+      break;
+    pthread_once(&once, initialize);
+    qsort(arg, 2, sizeof(int), compare);
+    sum += steps[i & 1](i);
+  }
+  if (sum != 32768)
+    values[0] = -1;
+  __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
+  return NULL;
+}
+__attribute__((constructor)) static void init_guest(void) {
+  unsigned long thread;
+  if (pthread_create(&thread, NULL, sort_thread, values))
+    return;
+  while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
+  }
+}
+#endif
+
+#ifdef CHECK_STDIO
+static int check_stdio(void) {
+  extern long write(int, const void *, size_t);
+  static const char log_line[4096] = "decoder log\n";
+  for (int i = 0; i < 64; ++i)
+    if (write(1, log_line, sizeof(log_line)) != sizeof(log_line))
+      return 0;
+  extern char __sF[];
+  extern int fileno(void *);
+  // Bionic LP64 FILE occupies 152 bytes, including for pre-API-23 __sF.
+  for (int fd = 0; fd < 3; ++fd)
+    if (fileno(__sF + fd * 152) != fd)
+      return 0;
+  extern char *__fgets_chk(char *, int, void *, __SIZE_TYPE__);
+  extern __SIZE_TYPE__ __fread_chk(void *, __SIZE_TYPE__, __SIZE_TYPE__, void *,
+                                   __SIZE_TYPE__);
+  char buf[4];
+  if (__fgets_chk(buf, sizeof(buf), __sF, sizeof(buf)) != buf ||
+      buf[0] != 'a' || buf[1] != '\n' || buf[2] != 0)
+    return 0;
+  if (__fread_chk(buf, 1, 2, __sF, sizeof(buf)) != 2 || buf[0] != 'b' ||
+      buf[1] != 'c')
+    return 0;
+  return 1;
+}
+#endif
+
+jint JNI_OnLoad(JavaVM *vm, void *reserved) {
+#ifdef ARM_CALLBACKS
+  if (!done || initialized != 1 || values[0] != 1 || values[1] != 2)
+    return JNI_ERR;
+#endif
+#ifdef CHECK_STDIO
+  if (!isolated || !check_cookie() || !check_stdio())
+    return JNI_ERR;
+#endif
+  void *environment;
+  if ((*vm)->GetEnv(vm, &environment, JNI_VERSION_1_6) != JNI_OK)
+    return JNI_ERR;
+  JNIEnv *env = environment;
+  const JNINativeMethod archive_methods[] = {
+      {"readNative", "(Ljava/lang/String;Ljava/lang/String;J)J", read_archive},
+      {"isEmptyNative", "(J)Z", is_empty},
+      {"nextNative", "(J)J", next_file},
+      {"closeNative", "(J)V", close_archive},
+  };
+  const JNINativeMethod file_methods[] = {
+      {"getNameNative", "(J)Ljava/lang/String;", file_name},
+#ifdef BAD_SIGNATURE
+      {"getLengthNative", "(J)J", file_length},
+#else
+      {"getLengthNative", "(J)I", file_length},
+#endif
+      {"readBytesNative", "(JII[BI)V", read_bytes},
+      {"closeNative", "(J)V", close_file},
+  };
+  if ((*env)->RegisterNatives(
+          env,
+          (*env)->FindClass(env, "com/facebook/superpack/SuperpackArchive"),
+          archive_methods, 4) != JNI_OK ||
+      (*env)->RegisterNatives(
+          env, (*env)->FindClass(env, "com/facebook/superpack/SuperpackFile"),
+          file_methods, 4) != JNI_OK)
+    return JNI_ERR;
+  return JNI_VERSION_1_6;
+}
