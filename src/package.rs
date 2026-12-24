@@ -85,6 +85,10 @@ pub struct Package {
     decoder: File,
 }
 
+fn named(name: &str, error: &Error) -> Error {
+    Error::Message(format!("{name}: {error}"))
+}
+
 fn visit_parts(
     inputs: &[impl AsRef<Path>],
     mut visit: impl FnMut(String, Apk) -> Result<()>,
@@ -94,15 +98,18 @@ fn visit_parts(
         for input in inputs {
             let path = input.as_ref();
             let file = File::open(path).map_err(|e| Error::operation("open APK", path, &e))?;
-            visit(
-                crate::quoted(path.as_os_str()),
-                checked_zip(Region::whole(file)?)?,
-            )?;
+            let name = crate::quoted(path.as_os_str());
+            let zip = Region::whole(file)
+                .map_err(Error::from)
+                .and_then(checked_zip)
+                .map_err(|e| named(&name, &e))?;
+            visit(name, zip)?;
         }
         return Ok(());
     }
-    let bundle = File::open(first)?;
-    let mut outer = checked_zip(&bundle)?;
+    let bundle = File::open(first).map_err(|e| Error::operation("open bundle", first, &e))?;
+    let mut outer =
+        checked_zip(&bundle).map_err(|e| named(&crate::quoted(first.as_os_str()), &e))?;
     let mut found = false;
     for index in 0..outer.len() {
         if !outer.by_index_data(index)?.name()?.ends_with(".apk") {
@@ -110,7 +117,10 @@ fn visit_parts(
         }
         let apk = outer.by_index(index)?;
         let name = format!("{:?}", apk.name()?);
-        visit(name, checked_zip(nested(&bundle, apk)?)?)?;
+        let zip = nested(&bundle, apk)
+            .and_then(checked_zip)
+            .map_err(|e| named(&name, &e))?;
+        visit(name, zip)?;
         found = true;
     }
     if !found {

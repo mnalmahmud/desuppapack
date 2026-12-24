@@ -28,86 +28,222 @@
 +#endif
  /* pthread cond struct as done in Android */
  typedef struct {
-@@ -320,4 +325,5 @@
+@@ -320,4 +325,45 @@
  }
  
++/* Bionic aligns its locks to four bytes, so a pointer stored in one cannot be
++ * read or written atomically. Publish the low word last. A low word in the
++ * static initializer range may be incomplete and is read again under a lock. */
++static pthread_mutex_t hybris_slot_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static uintptr_t hybris_read_slot(const void *slot)
++{
++    const uint32_t *words = slot;
++    uintptr_t low = __atomic_load_n(&words[0], __ATOMIC_ACQUIRE);
++    return low | (uintptr_t)__atomic_load_n(&words[1], __ATOMIC_RELAXED) << 32;
++}
++
++static uintptr_t hybris_load(const void *slot)
++{
++    uintptr_t value = hybris_read_slot(slot);
++    if ((uint32_t)value <= 0xFFFF) {
++        pthread_mutex_lock(&hybris_slot_lock);
++        value = hybris_read_slot(slot);
++        pthread_mutex_unlock(&hybris_slot_lock);
++    }
++    return value;
++}
++
++/* Install a lock on first use. If another thread won, use its lock instead. */
++static void *hybris_install(void *slot, void *fresh)
++{
++    uint32_t *words = slot;
++    pthread_mutex_lock(&hybris_slot_lock);
++    uintptr_t value = hybris_read_slot(slot);
++    if (value <= 0xFFFF) {
++        value = (uintptr_t)fresh;
++        __atomic_store_n(&words[1], (uint32_t)(value >> 32), __ATOMIC_RELAXED);
++        __atomic_store_n(&words[0], (uint32_t)value, __ATOMIC_RELEASE);
++        fresh = NULL;
++    }
++    pthread_mutex_unlock(&hybris_slot_lock);
++    free(fresh);
++    return (void *)value;
++}
++
 +#if 0
  /*
   * utils, such as malloc, memcpy
-@@ -419,4 +425,5 @@
+@@ -419,4 +465,5 @@
   * */
  
 +#endif
  static int _hybris_hook_pthread_create(pthread_t *thread, const pthread_attr_t *__attr,
                               void *(*start_routine)(void*), void *arg)
-@@ -432,4 +439,5 @@
+@@ -432,4 +479,5 @@
  }
  
 +#if 0
  static int _hybris_hook_pthread_kill(pthread_t thread, int sig)
  {
-@@ -467,4 +475,5 @@
+@@ -467,4 +515,5 @@
   * */
  
 +#endif
  static int _hybris_hook_pthread_attr_init(pthread_attr_t *__attr)
  {
-@@ -503,4 +512,5 @@
+@@ -503,4 +552,5 @@
  }
  
 +#if 0
  static int _hybris_hook_pthread_attr_getdetachstate(pthread_attr_t const *__attr, int *state)
  {
-@@ -665,4 +675,5 @@
+@@ -665,4 +715,5 @@
   * */
  
 +#endif
  static int _hybris_hook_pthread_mutex_init(pthread_mutex_t *__mutex,
                            __const pthread_mutexattr_t *__mutexattr)
-@@ -803,4 +814,5 @@
+@@ -732,5 +783,5 @@
+     }
+ 
+-    uintptr_t value = (*(uintptr_t *) __mutex);
++    uintptr_t value = hybris_load(__mutex);
+     if (hybris_check_android_shared_mutex(value)) {
+         LOGD("Shared mutex with Android, not locking.");
+@@ -745,6 +796,5 @@
+         TRACE("value %p <= ANDROID_TOP_ADDR_VALUE_MUTEX 0x%x",
+               (void*) value, ANDROID_TOP_ADDR_VALUE_MUTEX);
+-        realmutex = hybris_alloc_init_mutex(value);
+-        *((uintptr_t *)__mutex) = (uintptr_t) realmutex;
++        realmutex = hybris_install(__mutex, hybris_alloc_init_mutex(value));
+     }
+ 
+@@ -784,5 +834,5 @@
+     }
+ 
+-    uintptr_t value = (*(uintptr_t *) __mutex);
++    uintptr_t value = hybris_load(__mutex);
+     if (hybris_check_android_shared_mutex(value)) {
+         LOGD("Shared mutex with Android, not unlocking.");
+@@ -803,4 +853,5 @@
  }
  
 +#if 0
  static int _hybris_hook_pthread_mutex_lock_timeout_np(pthread_mutex_t *__mutex, unsigned __msecs)
  {
-@@ -875,4 +887,5 @@
+@@ -875,4 +926,5 @@
   * */
  
 +#endif
  static int _hybris_hook_pthread_cond_init(pthread_cond_t *cond,
                                  const pthread_condattr_t *attr)
-@@ -924,5 +937,5 @@
+@@ -924,5 +976,5 @@
           * requirement. To prevent deadlocks reset the reference count of the
           * condition variable. */
 -        realcond->__data.__wrefs = 0;
 +        // musl has no glibc waiter count.
          ret = pthread_cond_destroy(realcond);
          free(realcond);
-@@ -1019,4 +1032,5 @@
+@@ -940,5 +992,5 @@
+ static int _hybris_hook_pthread_cond_broadcast(pthread_cond_t *cond)
+ {
+-    uintptr_t value = (*(uintptr_t *) cond);
++    uintptr_t value = hybris_load(cond);
+ 
+     TRACE_HOOK("cond %p", cond);
+@@ -954,6 +1006,5 @@
+ 
+     if (value <= ANDROID_TOP_ADDR_VALUE_COND) {
+-        realcond = hybris_alloc_init_cond();
+-        *((uintptr_t *) cond) = (uintptr_t) realcond;
++        realcond = hybris_install(cond, hybris_alloc_init_cond());
+     }
+ 
+@@ -963,5 +1014,5 @@
+ static int _hybris_hook_pthread_cond_signal(pthread_cond_t *cond)
+ {
+-    uintptr_t value = (*(uintptr_t *) cond);
++    uintptr_t value = hybris_load(cond);
+ 
+     TRACE_HOOK("cond %p", cond);
+@@ -977,6 +1028,5 @@
+ 
+     if (value <= ANDROID_TOP_ADDR_VALUE_COND) {
+-        realcond = hybris_alloc_init_cond();
+-        *((uintptr_t *) cond) = (uintptr_t) realcond;
++        realcond = hybris_install(cond, hybris_alloc_init_cond());
+     }
+ 
+@@ -987,6 +1037,6 @@
+ {
+     /* Both cond and mutex can be statically initialized, check for both */
+-    uintptr_t cvalue = (*(uintptr_t *) cond);
+-    uintptr_t mvalue = (*(uintptr_t *) mutex);
++    uintptr_t cvalue = hybris_load(cond);
++    uintptr_t mvalue = hybris_load(mutex);
+ 
+     TRACE_HOOK("cond %p mutex %p", cond, mutex);
+@@ -1003,6 +1053,5 @@
+ 
+     if (cvalue <= ANDROID_TOP_ADDR_VALUE_COND) {
+-        realcond = hybris_alloc_init_cond();
+-        *((uintptr_t *) cond) = (uintptr_t) realcond;
++        realcond = hybris_install(cond, hybris_alloc_init_cond());
+     }
+ 
+@@ -1012,6 +1061,5 @@
+ 
+     if (mvalue <= ANDROID_TOP_ADDR_VALUE_MUTEX) {
+-        realmutex = hybris_alloc_init_mutex(mvalue);
+-        *((uintptr_t *) mutex) = (uintptr_t) realmutex;
++        realmutex = hybris_install(mutex, hybris_alloc_init_mutex(mvalue));
+     }
+ 
+@@ -1019,4 +1067,5 @@
  }
  
 +#if 0
  static int _hybris_hook_pthread_cond_clockwait(pthread_cond_t *cond, pthread_mutex_t *mutex,
                   clockid_t clock_id, const struct timespec *abstime)
-@@ -1291,4 +1305,5 @@
+@@ -1291,7 +1340,8 @@
  }
  
 +#endif
  static pthread_rwlock_t* hybris_set_realrwlock(pthread_rwlock_t *rwlock)
  {
-@@ -1381,4 +1396,5 @@
+-    uintptr_t value = (*(uintptr_t *) rwlock);
++    uintptr_t value = hybris_load(rwlock);
+     pthread_rwlock_t *realrwlock = (pthread_rwlock_t *) value;
+ 
+@@ -1300,6 +1350,5 @@
+ 
+     if ((uintptr_t)realrwlock <= ANDROID_TOP_ADDR_VALUE_RWLOCK) {
+-        realrwlock = hybris_alloc_init_rwlock();
+-        *((uintptr_t *)rwlock) = (uintptr_t) realrwlock;
++        realrwlock = hybris_install(rwlock, hybris_alloc_init_rwlock());
+     }
+     return realrwlock;
+@@ -1364,5 +1413,5 @@
+ static int _hybris_hook_pthread_rwlock_unlock(pthread_rwlock_t *__rwlock)
+ {
+-    uintptr_t value = (*(uintptr_t *) __rwlock);
++    uintptr_t value = hybris_load(__rwlock);
+ 
+     TRACE_HOOK("rwlock %p", __rwlock);
+@@ -1381,4 +1430,5 @@
  }
  
 +#if 0
  /* Bionic implementation of pthread_cleanup_push/pop doesn't support C++ exceptions
     and thread cancelation. We only make sure to call the cleanup routine when
-@@ -1510,4 +1526,5 @@
+@@ -1510,4 +1560,5 @@
  };
  
 +#endif
  /*
   * redirection for bionic's __sF, which is defined as:
-@@ -1521,5 +1538,6 @@
+@@ -1521,5 +1572,6 @@
   *   Currently, only fputs is managed.
   */
 -static char _hybris_hook_sF[3 * sizeof(struct bionic_file)] = {0};
@@ -115,7 +251,7 @@
 +#define _hybris_hook_sF ((char *)guest_streams)
  static FILE *_get_actual_fp(FILE *fp)
  {
-@@ -1527,7 +1545,7 @@
+@@ -1527,7 +1579,7 @@
      if (c_fp == &_hybris_hook_sF[0])
          return stdin;
 -    else if (c_fp == &_hybris_hook_sF[sizeof(struct bionic_file)])
@@ -125,78 +261,58 @@
 +    else if (c_fp == &_hybris_hook_sF[sizeof(struct __sFILE) * 2])
          return stderr;
  
-@@ -1581,4 +1599,5 @@
+@@ -1567,8 +1619,4 @@
+     TRACE_HOOK("fp %p", fp);
+ 
+-    if(fileno(_get_actual_fp(fp)) < 0) {
+-        return 0;
+-    }
+-
+     return fflush(_get_actual_fp(fp));
+ }
+@@ -1581,4 +1629,5 @@
  }
  
 +#if 0
  static int _hybris_hook_fgetpos(FILE *fp, bionic_fpos_t *pos)
  {
-@@ -1605,4 +1624,5 @@
+@@ -1605,4 +1654,5 @@
  }
  
 +#endif
  static char* _hybris_hook_fgets(char *s, int n, FILE *fp)
  {
-@@ -1682,4 +1702,5 @@
+@@ -1682,4 +1732,5 @@
  }
  
 +#if 0
  static int _hybris_hook_fseeko(FILE *fp, bionic_off_t offset, int whence)
  {
-@@ -1718,4 +1739,5 @@
+@@ -1718,4 +1769,5 @@
  }
  
 +#endif
  static long _hybris_hook_ftell(FILE *fp)
  {
-@@ -1725,4 +1747,5 @@
+@@ -1725,4 +1777,5 @@
  }
  
 +#if 0
  static bionic_off_t _hybris_hook_ftello(FILE *fp)
  {
-@@ -1739,4 +1762,5 @@
+@@ -1739,4 +1792,5 @@
  }
  
 +#endif
  static size_t _hybris_hook_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *fp)
  {
-@@ -1823,4 +1847,5 @@
+@@ -1823,4 +1877,5 @@
  }
  
 +#if 0
  static int _hybris_hook_pclose(FILE *fp)
  {
-@@ -4019,2 +4044,3 @@
+@@ -4019,2 +4074,3 @@
  }
  
 +#endif
---- a/hybris/common/hooks_shm.c
-+++ b/hybris/common/hooks_shm.c
-@@ -1,2 +1,3 @@
-+// Modified by desuppapack to adapt shared memory helpers to musl.
- /*
-  * Copyright (c) 2012 Carsten Munk <carsten.munk@gmail.com>
-@@ -17,5 +18,6 @@
-  */
- 
--#include "config.h"
-+#define _GNU_SOURCE
-+#include <unistd.h>
- 
- #include "hooks_shm.h"
-@@ -134,5 +136,5 @@
-             umask(pumask);
-             if (_hybris_shm_fd >= 0) {
--                TEMP_FAILURE_RETRY(ftruncate( _hybris_shm_fd, size_to_map ));
-+                while (ftruncate(_hybris_shm_fd, size_to_map) == -1 && errno == EINTR) {}
-                 /* Map the memory object */
-                 _hybris_shm_data = (hybris_shm_data_t *)mmap( NULL, size_to_map,
-@@ -170,5 +172,6 @@
- static void _hybris_shm_extend_region()
- {
--    TEMP_FAILURE_RETRY(ftruncate( _hybris_shm_fd, _current_mapped_size + HYBRIS_DATA_SIZE ));
-+    while (ftruncate(_hybris_shm_fd, _current_mapped_size + HYBRIS_DATA_SIZE) == -1 &&
-+           errno == EINTR) {}
-     _hybris_shm_data->max_offset += HYBRIS_DATA_SIZE;
- 

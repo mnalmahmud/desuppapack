@@ -36,6 +36,10 @@ static void close_archive(JNIEnv *env, jclass type, jlong archive) {
 #ifdef BAD_ARCHIVE_CLOSE
   fail_close(env, type);
 #endif
+#ifdef HANG_ARCHIVE_CLOSE
+  for (volatile int spin = 1; spin;) {
+  }
+#endif
 }
 
 static jstring file_name(JNIEnv *env, jclass type, jlong file) {
@@ -106,14 +110,15 @@ static int check_cookie(void) {
   extern size_t fwrite(const void *, size_t, size_t, void *);
   extern int fseek(void *, long, int);
   extern int fclose(void *);
+  extern int fflush(void *);
   char data = 0, byte = 0;
   void *stream = funopen(&data, read_cookie, NULL, seek_cookie, close_cookie);
   if (!stream || fseek(stream, 42, 0) || fread(&byte, 1, 1, stream) != 1 ||
       byte != 42 || fclose(stream) || data != 43)
     return 0;
   stream = funopen(&data, NULL, write_cookie, NULL, NULL);
-  return stream && fwrite("x", 1, 1, stream) == 1 && !fclose(stream) &&
-         data == 'x';
+  return stream && fwrite("x", 1, 1, stream) == 1 && !fflush(stream) &&
+         data == 'x' && !fclose(stream);
 }
 
 static int isolated;
@@ -128,6 +133,64 @@ __attribute__((constructor)) static void check_isolation(void) {
              __open_2("private.txt", 0) < 0 && __open_2("/archive", 1) < 0 &&
              !fopen("private.txt", "r") && !fopen("created.txt", "w") &&
              !fopen("/archive", "r+");
+}
+#endif
+
+#ifdef STATIC_LOCKS
+// Race two threads to the first use of zero-initialized Bionic locks.
+enum { ROUNDS = 20000 };
+extern int pthread_create(unsigned long *, const void *, void *(*)(void *),
+                          void *);
+extern int pthread_mutex_lock(void *);
+extern int pthread_mutex_unlock(void *);
+extern int pthread_rwlock_wrlock(void *);
+extern int pthread_rwlock_unlock(void *);
+// Bionic aligns both types to four bytes. Offset them from eight.
+static struct {
+  _Alignas(8) int offset;
+  int mutex[10];
+  int rwlock[14];
+} locks[ROUNDS];
+static int arrived[ROUNDS], inside[2], overlaps, finished, progress;
+
+static void check_exclusive(int *count) {
+  if (__atomic_add_fetch(count, 1, __ATOMIC_SEQ_CST) != 1)
+    __atomic_add_fetch(&overlaps, 1, __ATOMIC_SEQ_CST);
+  for (volatile int i = 0; i < 50; i++) {
+  }
+  __atomic_sub_fetch(count, 1, __ATOMIC_SEQ_CST);
+}
+static void *contend(void *arg) {
+  for (int i = 0; i < ROUNDS; i++) {
+    __atomic_add_fetch(&arrived[i], 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&arrived[i], __ATOMIC_SEQ_CST) != 2) {
+    }
+    pthread_mutex_lock(locks[i].mutex);
+    check_exclusive(&inside[0]);
+    pthread_mutex_unlock(locks[i].mutex);
+    pthread_rwlock_wrlock(locks[i].rwlock);
+    check_exclusive(&inside[1]);
+    pthread_rwlock_unlock(locks[i].rwlock);
+    __atomic_add_fetch(&progress, 1, __ATOMIC_SEQ_CST);
+  }
+  __atomic_add_fetch(&finished, 1, __ATOMIC_SEQ_CST);
+  return NULL;
+}
+static int check_locks(void) {
+  unsigned long thread;
+  for (int i = 0; i < 2; i++)
+    if (pthread_create(&thread, NULL, contend, NULL))
+      return 0;
+  // A lost lock can block both threads forever. Give up without progress.
+  int seen = 0;
+  for (long idle = 0; __atomic_load_n(&finished, __ATOMIC_SEQ_CST) != 2;) {
+    int now = __atomic_load_n(&progress, __ATOMIC_SEQ_CST);
+    idle = now == seen ? idle + 1 : 0;
+    seen = now;
+    if (idle > 2000000000)
+      return 0;
+  }
+  return !overlaps;
 }
 #endif
 
@@ -218,6 +281,24 @@ static jobjectArray unpack_asset(JNIEnv *env, jclass cls, jobject manager,
 }
 #endif
 
+#ifdef OPENBOX
+static jlong open_box(JNIEnv *env, jclass cls, jint fd, jlong offset,
+                      jlong length) {
+  return fd == 0 && offset == 0 && length == 4;
+}
+static jint box_count(JNIEnv *env, jclass cls, jlong box) { return 2; }
+static jlong box_size(JNIEnv *env, jclass cls, jlong box, jint index) {
+#ifdef BAD_SIZE
+  return -1;
+#endif
+  return index ? 0 : 5;
+}
+static jlong box_data(JNIEnv *env, jclass cls, jlong box, jint index) {
+  return index ? 0 : (jlong) "hello";
+}
+static void close_box(JNIEnv *env, jclass cls, jlong box) {}
+#endif
+
 jint JNI_OnLoad(JavaVM *vm, void *reserved) {
 #ifdef ARM_CALLBACKS
   if (!done || initialized != 1 || values[0] != 1 || values[1] != 2)
@@ -225,6 +306,10 @@ jint JNI_OnLoad(JavaVM *vm, void *reserved) {
 #endif
 #ifdef CHECK_STDIO
   if (!isolated || !check_cookie() || !check_stdio())
+    return JNI_ERR;
+#endif
+#ifdef STATIC_LOCKS
+  if (!check_locks())
     return JNI_ERR;
 #endif
   void *environment;
@@ -240,6 +325,18 @@ jint JNI_OnLoad(JavaVM *vm, void *reserved) {
   };
   jclass cls = (*env)->FindClass(env, "com/facebook/superpack/AssetDecompressor");
   return (*env)->RegisterNatives(env, cls, &asset, 1) ? JNI_ERR : JNI_VERSION_1_6;
+#endif
+#ifdef OPENBOX
+  const JNINativeMethod box[] = {
+      {"openNative", "(IJJ)J", open_box},
+      {"getFileCountNative", "(J)I", box_count},
+      {"getFileSizeNative", "(JI)J", box_size},
+      {"getFilePtrNative", "(JI)J", box_data},
+      {"closeNative", "(J)V", close_box},
+  };
+  jclass owner =
+      (*env)->FindClass(env, "com/whatsapp/superpack/WhatsAppOpenboxArchive");
+  return (*env)->RegisterNatives(env, owner, box, 5) ? JNI_ERR : JNI_VERSION_1_6;
 #endif
   const JNINativeMethod archive_methods[] = {
       {"readNative", "(Ljava/lang/String;Ljava/lang/String;J)J", read_archive},

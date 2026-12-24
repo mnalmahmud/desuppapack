@@ -85,6 +85,7 @@ fn adjacent_decoder_and_existing_destination() {
 
     case.write("input/first", b"keep");
     case.failure(&[INPUT], "create output directory");
+    case.failure(&[INPUT], "choose another with --output");
     assert_eq!(case.read("input/first"), b"keep");
 }
 
@@ -95,6 +96,32 @@ fn write_failure_preserves_other_entries() {
     assert_eq!(case.read("input/first"), [1]);
     assert_eq!(case.read("input/last"), [3]);
     assert_eq!(case.entries("input"), 2);
+}
+
+#[test]
+fn listing_reports_its_own_write_errors() {
+    // Keep the decoder alive so the parent has to kill it.
+    let case = Case::raw(&["-DHANG_ARCHIVE_CLOSE"]);
+    let full = fs::File::options().write(true).open("/dev/full").unwrap();
+    let result = case.command(&["-l", INPUT]).stdout(full).output().unwrap();
+    assert_failure(&result, "No space left on device");
+}
+
+#[test]
+fn openbox_entries_are_listed_and_extracted_by_index() {
+    let case = Case::new();
+    case.decoder(&["-DOPENBOX"]);
+    case.write("input.oba", b"data");
+    assert_eq!(case.stdout(&["-l", "input.oba"]), b"0\n1\n");
+    case.success(&["input.oba"]);
+    assert_eq!(case.read("input/0"), b"hello");
+    assert_eq!(case.read("input/1"), b"");
+    case.success(&["input.oba", "-i", "1", "-o", "selected"]);
+    assert_eq!(case.entries("selected"), 1);
+
+    case.decoder(&["-DOPENBOX", "-DBAD_SIZE"]);
+    case.failure(&["input.oba", "-o", "bad"], "invalid Openbox length");
+    assert!(!case.path("bad").exists());
 }
 
 #[test]

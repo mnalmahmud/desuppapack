@@ -59,29 +59,49 @@ fn prepare(x86_64: bool) -> fs::File {
     lock.lock_shared().unwrap();
     let mut patches = sources(watch("patches"), "patch");
     patches.retain(|p| x86_64 || !p.ends_with("digitalis.patch"));
+    // The reverse check alone misses hunks that a newer patch no longer has.
+    let record = |patch: &Path| {
+        let name = patch.file_stem().unwrap();
+        Path::new("vendor")
+            .join(name)
+            .join(".git/desuppapack.patch")
+    };
     let applied = |path: &PathBuf| {
-        git_apply(path)
-            .args(["--reverse", "--check"])
-            .output()
-            .unwrap()
-            .status
-            .success()
+        fs::read(record(path)).is_ok_and(|old| old == fs::read(path).unwrap())
+            && git_apply(path)
+                .args(["--reverse", "--check"])
+                .output()
+                .unwrap()
+                .status
+                .success()
     };
     if !patches.iter().all(applied) {
         lock.unlock().unwrap();
         lock.lock().unwrap();
         for patch in patches.into_iter().filter(|p| !applied(p)) {
+            // A checkout with an older patch must be reset first. Stash it to keep local edits.
+            let clean = git_apply(&patch).arg("--check").output().unwrap();
+            if !clean.status.success() {
+                let name = patch.file_stem().unwrap().display();
+                println!("cargo:warning=stashed changes in vendor/{name} to apply a new patch");
+                run(git(&patch).args(["stash", "push", "--quiet"]));
+            }
             run(&mut git_apply(&patch));
+            fs::copy(&patch, record(&patch)).unwrap();
         }
     }
     lock
 }
 
-fn git_apply(patch: &Path) -> Command {
+fn git(patch: &Path) -> Command {
     let mut git = Command::new("git");
-    git.current_dir(Path::new("vendor").join(patch.file_stem().unwrap()))
-        .arg("apply")
-        .arg(patch.canonicalize().unwrap());
+    git.current_dir(Path::new("vendor").join(patch.file_stem().unwrap()));
+    git
+}
+
+fn git_apply(patch: &Path) -> Command {
+    let mut git = git(patch);
+    git.arg("apply").arg(patch.canonicalize().unwrap());
     git
 }
 
@@ -121,7 +141,6 @@ fn android(mut c: cc::Build) {
     c.include(common)
         .include(watch("vendor/bionic/libc/include/bits"))
         .file("src/android/symbols.c")
-        .file(common.join("hooks_shm.c"))
         .compile("android");
 }
 

@@ -8,6 +8,10 @@ struct symbol {
 };
 
 #include "hooks_shm.h"
+// No import can request a process-shared lock, so no lock lives in shared memory.
+hybris_shm_pointer_t hybris_shm_alloc(size_t size) { return 0; }
+int hybris_is_pointer_in_shm(void *ptr) { return 0; }
+void *hybris_get_shmpointer(hybris_shm_pointer_t handle) { return NULL; }
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
