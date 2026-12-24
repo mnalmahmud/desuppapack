@@ -17,7 +17,7 @@ elf_loader = { version = "=0.19.1", default-features = false, features = ["std",
 jni-sys = "0.4.1"
 getrandom = "0.4"
 libc = "0.2"
-lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 rustix = { version = "1.1.4", features = ["fs", "event"] }
 seccompiler = "0.5"
 tempfile = "3"
