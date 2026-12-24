@@ -25,7 +25,6 @@ python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
 
 checkout() {
     repo=vendor/$1
-    patch="$PWD/patches/$1.patch"
     url=$2
     revision=$3
     shift 3
@@ -36,8 +35,9 @@ checkout() {
         return
     fi
     git -C "$repo" fetch -q --depth=1 --no-tags "$url" "$revision"
-    if [ -f "$patch" ] && git -C "$repo" apply --reverse --check "$patch" 2>/dev/null; then
-        git -C "$repo" apply --reverse "$patch"
+    # Set the old patch and any local edits aside. A new checkout has no commit to stash.
+    if git -C "$repo" rev-parse --verify -q HEAD >/dev/null; then
+        git -C "$repo" stash push -q
     fi
     if [ "$#" -gt 0 ]; then
         git -C "$repo" sparse-checkout set --no-cone "$@"
@@ -48,7 +48,7 @@ checkout() {
 checkout bionic https://android.googlesource.com/platform/bionic 731631f300090436d7f5df80d50b6275c8c60a93 \
     /libc/bionic/fortify.cpp /libc/include/bits/struct_file.h
 checkout libhybris https://github.com/libhybris/libhybris.git 7079712a42ea2754adf747e70c6cc75764c8596e \
-    /LICENSE.Apache2 '/hybris/common/hooks*' /hybris/common/logging.h /hybris/common/sysconf.c
+    /LICENSE.Apache2 /hybris/common/hooks.c /hybris/common/hooks_shm.h /hybris/common/sysconf.c
 checkout libjnivm https://github.com/ChristopherHX/libjnivm.git f24b98c198fcc5c59a68d1efadd3f5791eb01c2e
 if [ "$arch" = x86_64 ]; then
     checkout native-bridge-support https://android.googlesource.com/platform/frameworks/libs/native_bridge_support 3d6ed1bcc2f0be54f92cf40458253647e8891176 \
@@ -114,8 +114,8 @@ for file in vendor/bionic/libc/bionic/fortify.cpp vendor/bionic/libc/include/bit
 done > "$licenses/bionic.txt"
 {
     echo 'Apache-2.0: libhybris hooks and sysconf, libjnivm JNI header'
-    grep -h 'Copyright' vendor/libhybris/hybris/common/hooks*.[ch] \
-        vendor/libhybris/hybris/common/logging.h vendor/libhybris/hybris/common/sysconf.c \
+    grep -h 'Copyright' vendor/libhybris/hybris/common/hooks.c \
+        vendor/libhybris/hybris/common/hooks_shm.h vendor/libhybris/hybris/common/sysconf.c \
         vendor/libjnivm/include/jni.h | sort -u
     if [ "${CARGO_BUILD_TARGET%%-*}" = x86_64 ]; then
         echo 'Apache-2.0: Digitalis and Android native bridge support'

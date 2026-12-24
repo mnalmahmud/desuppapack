@@ -53,7 +53,10 @@ fn latest(package: &str) -> (PathBuf, &'static str) {
     // Redirect URLs expire. Compare the final object's ETag and byte length instead.
     // Request the complete bundle when the decoder lives in an ABI split.
     let format = match package {
-        "com.whatsapp" | "com.whatsapp.w4b" | "com.instagram.barcelona" => "XAPK",
+        "com.whatsapp"
+        | "com.whatsapp.w4b"
+        | "com.instagram.barcelona"
+        | "com.facebook.pages.app" => "XAPK",
         _ => "APK",
     };
     let url = format!("https://d.apkpure.net/b/{format}/{package}?version=latest");

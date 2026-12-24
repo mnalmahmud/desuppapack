@@ -272,4 +272,118 @@ mod tests {
         assert!(expand([XZ, b"x"].concat().as_slice()).is_err());
         assert!(expand(XZ.repeat(2).as_slice()).is_err());
     }
+
+    const ARCHIVE: &[u8] = b"\x00\x01\xc0\x50\x01\xaf\xab\x05data";
+
+    // One load segment maps ARCHIVE at 0x1000. A missing symbol stays undefined.
+    fn library(start: Option<u64>, end: Option<u64>, size: Option<u64>) -> Vec<u8> {
+        const NAMES: &[u8] =
+            b"\0_superpack_archive_start\0_superpack_archive_end\0_superpack_archive_size\0";
+        let half = |n: u16| n.to_le_bytes().to_vec();
+        let word = |n: u32| n.to_le_bytes().to_vec();
+        let long = |n: usize| (n as u64).to_le_bytes().to_vec();
+        let section = |kind, offset, size, link, entry| {
+            [
+                word(0),
+                word(kind),
+                long(0),
+                long(0),
+                long(offset),
+                long(size),
+                word(link),
+                word(0),
+                long(8),
+                long(entry),
+            ]
+            .concat()
+        };
+        let symbol = |name, value: Option<u64>| {
+            let index = u16::from(value.is_some());
+            let value = value.unwrap_or(0).to_le_bytes().to_vec();
+            [word(name), vec![0x10, 0], half(index), value, long(0)].concat()
+        };
+        // ELF header, program header, three section headers, symbols, names, archive.
+        let (programs, sections, symbols) = (64, 120, 312);
+        let names = symbols + 4 * 24;
+        let data = names + NAMES.len();
+        [
+            b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0".to_vec(),
+            half(3),
+            half(62),
+            word(1),
+            long(0),
+            long(programs),
+            long(sections),
+            word(0),
+            half(64),
+            half(56),
+            half(1),
+            half(64),
+            half(3),
+            half(0),
+            word(elf::abi::PT_LOAD),
+            word(4),
+            long(data),
+            long(0x1000),
+            long(0x1000),
+            long(ARCHIVE.len()),
+            long(ARCHIVE.len()),
+            long(1),
+            section(0, 0, 0, 0, 0),
+            section(elf::abi::SHT_DYNSYM, symbols, 4 * 24, 2, 24),
+            section(elf::abi::SHT_STRTAB, names, NAMES.len(), 0, 0),
+            symbol(0, None),
+            symbol(1, start),
+            symbol(26, end),
+            symbol(49, size),
+            NAMES.to_vec(),
+            ARCHIVE.to_vec(),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn embedded_archives_match_their_exported_range() {
+        for (end, size) in [
+            (Some(0x100c), Some(12)),
+            (Some(0x100c), None),
+            (None, Some(12)),
+        ] {
+            let input = embedded(library(Some(0x1000), end, size).as_slice());
+            let mut bytes = Vec::new();
+            input
+                .unwrap()
+                .unwrap()
+                .file
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(bytes, ARCHIVE);
+        }
+        for ordinary in [
+            library(None, Some(0x100c), Some(12)),
+            b"not an ELF".to_vec(),
+        ] {
+            assert!(embedded(ordinary.as_slice()).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn embedded_archives_with_invalid_ranges_are_rejected() {
+        for (start, end, size) in [
+            (0x1000, None, None),
+            (0x100c, Some(0x1000), None),
+            (0x100c, Some(0x1000), Some(12)),
+            (0x1000, Some(0x100c), Some(11)),
+            (0x1000, Some(0x100d), None),
+            (0xfff, Some(0x100c), None),
+            (0x1001, Some(0x100c), None),
+            (u64::MAX, None, Some(12)),
+            (0x1000, None, Some(u64::MAX)),
+        ] {
+            assert!(
+                embedded(library(Some(start), end, size).as_slice()).is_err(),
+                "{start:#x} {end:x?} {size:?}"
+            );
+        }
+    }
 }

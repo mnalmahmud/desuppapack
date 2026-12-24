@@ -53,6 +53,10 @@ fn matches_path(pattern: &[u8], path: &[u8]) -> bool {
     unsafe { libc::fnmatch(pattern.as_ptr(), path.as_ptr(), 0) == 0 }
 }
 
+fn selected(paths: &[OsString], path: &[u8]) -> bool {
+    paths.is_empty() || paths.iter().any(|p| matches_path(p.as_bytes(), path))
+}
+
 pub struct Selection {
     prefix: Vec<u8>,
     paths: Vec<OsString>,
@@ -60,11 +64,7 @@ pub struct Selection {
 
 impl Selection {
     pub fn accepts(&self, name: &[u8]) -> bool {
-        if self.paths.is_empty() {
-            return true;
-        }
-        let full = [self.prefix.as_slice(), name].concat();
-        self.paths.iter().any(|p| matches_path(p.as_bytes(), &full))
+        selected(&self.paths, &[self.prefix.as_slice(), name].concat())
     }
 }
 
@@ -181,13 +181,7 @@ fn receive(mut reader: impl Read, output: &Request<'_>, prefix: &str) -> io::Res
         reader.read_exact(&mut buf[..len])?;
         let name = [prefix.as_bytes(), &buf[..len]].concat();
         // Enforce the selection independently of the sandboxed decoder.
-        if (!output.paths.is_empty()
-            && !output
-                .paths
-                .iter()
-                .any(|p| matches_path(p.as_bytes(), &name)))
-            || (output.files.is_none() && remaining != 0)
-        {
+        if !selected(output.paths, &name) || (output.files.is_none() && remaining != 0) {
             break;
         }
         if !output.paths.is_empty() {
@@ -301,11 +295,14 @@ pub fn extract(decoder: &File, input: &Input, output: &Request<'_>, prefix: &str
         message: Vec::new(),
     };
     let result = receive(BufReader::with_capacity(CHUNK, &mut pipes), output, prefix);
-    if result
-        .as_ref()
-        .is_err_and(|e| e.kind() != io::ErrorKind::UnexpectedEof)
+    // On EOF the decoder exited, so its status and log explain the failure.
+    // Report any other error directly, not the kill that follows it.
+    if let Err(error) = &result
+        && error.kind() != io::ErrorKind::UnexpectedEof
     {
         let _ = child.kill();
+        child.wait()?;
+        return Ok(result?);
     }
     let mut msg = pipes.message;
     if let Some(mut log) = pipes.log {

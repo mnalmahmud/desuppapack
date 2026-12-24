@@ -46,8 +46,15 @@ impl<'a> Output<'a> {
         root: &'a Path,
         report: &'a mut (dyn FnMut(Event<'_>) + Send),
     ) -> Result<Self> {
-        fs::create_dir(root)
-            .map_err(|error| Error::operation("create output directory", root, &error))?;
+        fs::create_dir(root).map_err(|error| {
+            let hint = if error.kind() == io::ErrorKind::AlreadyExists {
+                ". Remove it or choose another with --output"
+            } else {
+                ""
+            };
+            let error = Error::operation("create output directory", root, &error);
+            Error::Message(format!("{error}{hint}"))
+        })?;
         let root = rustix::fs::open(root, DIR_FLAGS, Mode::empty()).map_err(io::Error::from)?;
         Ok(Self {
             root,
@@ -110,13 +117,14 @@ impl<'a> Output<'a> {
             Some(path) => self.open_dir(path)?,
             None => self.root.try_clone()?,
         };
-        rustix::fs::renameat_with(
-            file.root,
-            &file.name,
-            &dir,
-            leaf,
-            rustix::fs::RenameFlags::NOREPLACE,
-        )?;
+        // Do not use RENAME_NOREPLACE: NFS and some FUSE filesystems reject it.
+        // This process created the root and archives never share a directory.
+        match rustix::fs::statat(&dir, leaf, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Err(rustix::io::Errno::EXIST.into()),
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+        rustix::fs::renameat(file.root, &file.name, &dir, leaf)?;
         file.name.clear();
         Ok(())
     }

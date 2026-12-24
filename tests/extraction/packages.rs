@@ -113,6 +113,18 @@ fn conflicting_split_paths_fail_before_extraction() {
     assert!(!case.path("base").exists());
 }
 
+#[test]
+fn unreadable_packages_are_named_in_errors() {
+    let case = splits();
+    case.failure(&["missing.apks"], "\"missing.apks\"");
+    case.write("corrupt.apk", b"junk");
+    case.failure(&["base.apk", "corrupt.apk"], "\"corrupt.apk\"");
+    case.write("outer.apks", b"junk");
+    case.failure(&["outer.apks"], "\"outer.apks\"");
+    case.write("nested.apks", apk(&[("inner.apk", b"junk")]));
+    case.failure(&["nested.apks"], "\"inner.apk\"");
+}
+
 fn reject(bytes: Vec<u8>, message: &str) {
     let case = Case::new();
     case.write("input.apk", bytes);
