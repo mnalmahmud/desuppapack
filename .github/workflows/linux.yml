@@ -43,6 +43,9 @@ jobs:
           key: zig-${{ runner.arch }}-${{ hashFiles('mise.toml') }}
       - run: mise x aqua:jdx/jactionlint@2.7.2 shellcheck@0.12.0 -- jactionlint .github/workflows/linux.yml
         if: runner.arch == 'X64'
+        env:
+          # Runners share an anonymous GitHub API limit, which can block this install.
+          GITHUB_TOKEN: ${{ github.token }}
       - run: cargo fmt --check
       - run: mise run sources
       - run: >-
