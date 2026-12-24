@@ -149,6 +149,13 @@ fn sandbox_precedes_constructors_and_preserves_stdio() {
 }
 
 #[test]
+fn native_callbacks_and_thread_keys_work() {
+    let case = Case::raw(&["-DARM_CALLBACKS"]);
+    case.success(&[INPUT]);
+    assert_eq!(case.read("input/first"), [1]);
+}
+
+#[test]
 fn static_locks_initialize_once_across_threads() {
     let case = Case::raw(&["-DSTATIC_LOCKS"]);
     case.success(&[INPUT]);

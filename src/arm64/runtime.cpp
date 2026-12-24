@@ -2,6 +2,7 @@
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/interpreter/arm64/interpreter.h"
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -136,12 +137,45 @@ int guest_log(int, const char *, const char *fmt) {
   fprintf(stderr, "android: %s\n", fmt);
   return 0;
 }
+// Host keys have no destructor. Guest destructors run when a guest thread
+// returns, while its guest stack still exists.
+std::atomic<uintptr_t> key_destructors[PTHREAD_KEYS_MAX]{};
+int create_key(pthread_key_t *key, uintptr_t destructor) {
+  int rc = pthread_key_create(key, nullptr);
+  if (!rc)
+    key_destructors[*key] = destructor;
+  return rc;
+}
+int delete_key(pthread_key_t key) {
+  if (key >= PTHREAD_KEYS_MAX)
+    return EINVAL;
+  key_destructors[key] = 0;
+  return pthread_key_delete(key);
+}
+void destroy_keys() {
+  // A destructor can set another value. POSIX bounds the number of passes.
+  bool again = true;
+  for (int pass = 0; again && pass < PTHREAD_DESTRUCTOR_ITERATIONS; ++pass) {
+    again = false;
+    for (pthread_key_t key = 0; key < PTHREAD_KEYS_MAX; ++key) {
+      uintptr_t destructor = key_destructors[key];
+      void *value = destructor ? pthread_getspecific(key) : nullptr;
+      if (!value)
+        continue;
+      pthread_setspecific(key, nullptr);
+      guest_call<void>(destructor, value);
+      again = true;
+    }
+  }
+}
 struct Start {
   uintptr_t fn, arg;
 };
 void *thread_start(void *data) {
   std::unique_ptr<Start> start(static_cast<Start *>(data));
-  return guest_call<void *>(start->fn, start->arg);
+  auto result = guest_call<void *>(start->fn, start->arg);
+  destroy_keys();
+  return result;
 }
 int create_thread(pthread_t *id, const pthread_attr_t *attr, uintptr_t fn,
                   uintptr_t arg) {

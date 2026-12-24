@@ -201,11 +201,20 @@ extern int pthread_create(unsigned long *, const void *, void *(*)(void *),
                           void *);
 extern void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
 extern int pthread_once(int *, void (*)(void));
+extern int pthread_key_create(unsigned *, void (*)(void *));
+extern int pthread_key_delete(unsigned);
+extern int pthread_setspecific(unsigned, const void *);
+extern void *pthread_getspecific(unsigned);
 static int once, initialized;
 static void initialize(void) { ++initialized; }
 static int done, values[] = {2, 1};
 static int compare(const void *a, const void *b) {
   return *(const int *)a - *(const int *)b;
+}
+static unsigned key;
+// The thread only counts as done once its key destructor has run.
+static void finish_thread(void *value) {
+  __atomic_store_n((int *)value, 1, __ATOMIC_RELEASE);
 }
 static unsigned identity(unsigned x) { return x; }
 static unsigned plus_one(unsigned x) { return x + 1; }
@@ -228,15 +237,20 @@ static void *sort_thread(void *arg) {
   }
   if (sum != 32768)
     values[0] = -1;
-  __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
+  if (pthread_getspecific(key) || pthread_setspecific(key, &done) ||
+      pthread_getspecific(key) != &done)
+    values[0] = -1;
   return NULL;
 }
 __attribute__((constructor)) static void init_guest(void) {
   unsigned long thread;
-  if (pthread_create(&thread, NULL, sort_thread, values))
+  if (pthread_key_create(&key, finish_thread) ||
+      pthread_create(&thread, NULL, sort_thread, values))
     return;
   while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) {
   }
+  if (pthread_getspecific(key) || pthread_key_delete(key))
+    values[0] = -1;
 }
 #endif
 
